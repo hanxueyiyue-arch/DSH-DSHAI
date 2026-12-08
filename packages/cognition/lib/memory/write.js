@@ -3,6 +3,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { collapseLabelPrefix } from './text-util.js';
+import { persistDecision } from './persist-policy.js';
+import { applyLayering } from './layering.js';
 
 export const MEMORY_KINDS = Object.freeze(['fact', 'inference', 'uncertain', 'action', 'observation', 'feedback', 'insight']);
 export const MEMORY_LAYERS = Object.freeze(['episodic', 'semantic', 'autobiographical', 'preference']);
@@ -89,7 +91,7 @@ const KNOWLEDGE_KINDS = new Set(['fact', 'inference', 'insight', 'uncertain']);
 // 两者区间完全重叠，任何 bodySim 阈值都会同时漏放和误伤。
 //
 // 所以改用语义硬门槛：新内容必须出现"明确替换"的说法，才允许让旧条失效。
-// 只收窄口径的替换短语——"改"这个字太宽（"改一下这个实现""你改动了什么"都会误中）。
+// 只收窄口径的替换短语——"改"这个字太宽（"要我改你的算法""你改啥了"都会误中）。
 const REPLACES = /(改成|改为|改到|改喝|改用|换用|换成|调整成|升级到|降级到|作废|废弃|取代|替换成|不再|取消|停止使用|not anymore|switch(?:ed)? to|no longer)/i;
 
 export function classifyRelation(state, input, { threshold = 0.85 } = {}) {
@@ -146,6 +148,14 @@ export function addMemory(state, input, { now = Date.now(), capacity = MEMORY_CA
   const importance = Math.min(5, Math.max(1, Number(input?.importance) || 3));
   const source = input?.source && typeof input.source === 'object' ? input.source : { level: 'inference' };
 
+  // ---- P1：源头治理（2026-11-30）----
+  // 发送/沉默/唤醒/工具回执只留经历与日志，不再产生长期记忆。
+  // 这里返回 skipped 而不是 error：调用方据此跳过落盘，但不算写入失败。
+  const policy = persistDecision({ kind, source });
+  if (!policy.persist) {
+    return { ok: false, skipped: 'persist-policy', reason: policy.reason, id: null, title };
+  }
+
   if (Array.isArray(state?.memories) && state.memories.length >= capacity) {
     return { ok: false, error: 'memory-capacity-reached' };
   }
@@ -158,8 +168,7 @@ export function addMemory(state, input, { now = Date.now(), capacity = MEMORY_CA
   // ---- H：写入时关系判定 ----
   // duplicate 直接并进原行；update 让旧行失效；contradict 留两行并连边。
   let relationVerdict = null;
-  // 偏好层例外：用户重复同一件事应当走"支持度+1"，而不是被当成 duplicate 并掉。
-  if (relation && layer !== 'preference') {
+  if (relation) {
     relationVerdict = classifyRelation(state, { kind, layer, title, content });
     if (relationVerdict.relation === 'duplicate') {
       const target = relationVerdict.target;
@@ -169,26 +178,7 @@ export function addMemory(state, input, { now = Date.now(), capacity = MEMORY_CA
     }
   }
 
-  // ---- 偏好层的「支持度」机制 ----
-  // 用户反复说同一件事时，应该加强原来那条，而不是再堆一条重复记忆。
-  // 实测 44 条偏好里已有 1 组完全同名、1 组近似重复；没有 support 就只会越堆越多。
-  if (layer === 'preference') {
-    const incomingConfidence = Number.isFinite(Number(input?.confidence)) ? Math.min(1, Math.max(0, Number(input.confidence))) : 0.6;
-    const hit = findSimilarPreference(state, { title, content });
-    if (hit) {
-      const support = (Number(hit.support) || 1) + 1;
-      const bumped = Math.min(0.98, Math.max(Number(hit.confidence) || 0, incomingConfidence) + 0.05);
-      hit.support = support;
-      hit.confidence = Number(bumped.toFixed(2));
-      hit.lastConfirmedAt = Number.isFinite(now) ? now : Date.now();
-      hit.updatedAt = new Date(hit.lastConfirmedAt).toISOString();
-      hit.confirmCount = support - 1;
-      if (Array.isArray(tags) && tags.length) {
-        hit.tags = [...new Set([...(Array.isArray(hit.tags) ? hit.tags : []), ...tags])].slice(0, 8);
-      }
-      return { ok: true, id: hit.id, existing: true, merged: 'preference-support', support, confidence: hit.confidence };
-    }
-  }
+
 
   const messageId = typeof source.messageId === 'string' ? source.messageId : null;
   if (messageId) {
@@ -217,6 +207,9 @@ export function addMemory(state, input, { now = Date.now(), capacity = MEMORY_CA
     importance,
     source,
     ...(Number.isFinite(confidence) ? { confidence: Math.min(1, Math.max(0, confidence)) } : {}),
+    // 主体（2026-11-30）：这条记忆讲的是谁——用户、她自己、外部环境。
+    // 目前只有自我抽取会写；其余路径留空，按 unknown 处理（不改变现有语义）。
+    ...(typeof input?.subject === 'string' ? { subject: input.subject } : {}),
     ...(layer === 'preference' ? { support: 1, lastConfirmedAt: timestamp } : {}),
     occurredAt: input?.occurredAt ?? timestamp,
     createdAt: iso,
@@ -244,16 +237,18 @@ export function addMemory(state, input, { now = Date.now(), capacity = MEMORY_CA
   if (relationVerdict?.relation === 'contradict' && relationVerdict.target) {
     row.contradicts = [relationVerdict.target.id];
   }
-  state.memories.push(row);
+  // D2 字段分层：写入时就带上 subject / temporalScope / traceLevel，旧行由回填补齐。
+  state.memories.push(applyLayering(row));
+  const stored = state.memories[state.memories.length - 1];
   return {
     ok: true,
-    id: row.id,
-    row,
+    id: stored.id,
+    row: stored,
     quality: quality.score,
     qualityBand: quality.band,
     relation: relationVerdict?.relation ?? 'unrelated',
-    ...(row.supersedes ? { supersedes: row.supersedes } : {}),
-    ...(row.contradicts ? { contradicts: row.contradicts } : {})
+    ...(stored.supersedes ? { supersedes: stored.supersedes } : {}),
+    ...(stored.contradicts ? { contradicts: stored.contradicts } : {})
   };
 }
 
@@ -277,23 +272,6 @@ function bigramJaccard(a, b) {
   return both / (ga.size + gb.size - both);
 }
 
-// 找"同一件事"的既有偏好：标题高度重合，或标题+正文综合高度重合。
-export function findSimilarPreference(state, { title, content }, { threshold = 0.72 } = {}) {
-  const rows = Array.isArray(state?.memories) ? state.memories : [];
-  const t = normalizeForCompare(title);
-  const c = normalizeForCompare(content);
-  let best = null;
-  let bestScore = 0;
-  for (const row of rows) {
-    if (!row || row.archivedAt || row.supersededBy || row.layer !== 'preference') continue;
-    const rt = normalizeForCompare(row.title);
-    const rc = normalizeForCompare(row.content);
-    const titleSim = bigramJaccard(t, rt);
-    const score = Math.max(titleSim, 0.5 * titleSim + 0.5 * bigramJaccard(c, rc));
-    if (score > bestScore) { bestScore = score; best = row; }
-  }
-  return bestScore >= threshold ? best : null;
-}
 
 // ---- 观察的「一个来源一条记忆」合并 ----
 // 由来（2026-11-24 实测）：120 条 observation 归并到 50 个来源，其中 22 个来源出现多次

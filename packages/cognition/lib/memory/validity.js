@@ -102,12 +102,23 @@ export function normalizeValidity(input = {}) {
  * （北京 08:00），读时就会重演"当天中午就过期"的 bug。所以读路径也走同一个 `expandDateOnly`。
  */
 function boundMs(raw, name) {
-  if (typeof raw !== 'string' || !raw) return NaN;
+  // 2026-12-01：兼容数字与 Date（老数据/外部写入的毫秒值），字符串仍走纯日期与 Date.parse。
+  if (raw === null || raw === undefined || raw === '') return NaN;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  if (raw instanceof Date) return raw.getTime();
+  if (typeof raw !== 'string') return NaN;
   if (DATE_ONLY.test(raw)) {
     const expanded = expandDateOnly(raw, name);
     return expanded === null ? NaN : Date.parse(expanded);
   }
   return Date.parse(raw);
+}
+
+/** 只有"明确的截止时间"才让一条记忆成为临时事实；仅有开始时间不算。
+ *  返回截止时间毫秒（解析失败/缺失返回 null），供分层与校验共用同一规则。 */
+export function validUntilTime(memory) {
+  const ms = boundMs(memory?.validUntil, 'validUntil');
+  return Number.isFinite(ms) ? ms : null;
 }
 
 export function timeState(memory, now = Date.now()) {

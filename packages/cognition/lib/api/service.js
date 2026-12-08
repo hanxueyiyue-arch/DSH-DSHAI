@@ -2,12 +2,17 @@
 // 只做：加载状态、收事件（校验/幂等/有界队列/回执）、只读 API、身份写入。
 // 不跑七阶段、不发消息、不起定时器、不联网。
 
-import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, readFileSync, copyFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createStore } from '../state/store.js';
 import { ACTIVITY_TAIL_MAX, RECENT_EVENT_IDS_MAX } from '../state/schema.js';
 import { normalizeEvent, normalizeIdentity } from './validate.js';
+import { normalizeOwnerLabel, DEFAULT_OWNER_LABEL } from '../state/owner-label.js';
 import { createCycle } from '../loop/cycle.js';
+import { createAEngine } from '../proactive/a-engine.js';
+import { normalizeHostDecision } from '../proactive/model-proposer.js';
+import { book, dueOf, consume } from '../proactive/a-core/alarm.mjs';
 import { createModelDecide } from '../decide/model-decide.js';
 import { planMaintenance } from '../memory/maintenance.js';
 import { planProposals, planDedupe, applyProposal as applyProposalToState, dismissProposal as dismissProposalToState } from '../memory/consolidate.js';
@@ -17,16 +22,29 @@ import { ensurePersona, personaView } from '../state/persona.js';
 import { maybeAppendChronicle, listChronicle, readChronicle, documentsRoot } from '../state/chronicle.js';
 import { createAssociationRuntime } from '../memory/assoc-runtime.js';
 import { createReflector } from '../self/reflection.js';
-import { createDailyJournal } from '../memory/diary.js';
-import { createDiary, reviseDiary, readDiaryHistory } from '../memory/journal-store.js';
+import {
+  readEvolved,
+  writeEvolved,
+  planPromotions,
+  applyPromotions,
+  appendPersonaTraitArchive,
+  matchEvolved
+} from '../self/persona-evolve.js';
+import { trimTraitHistory, appendTraitHistoryArchive } from '../self/trait-history.js';
+import { createDiary, reviseDiary, readDiaryHistory, readDiaryIndex } from '../memory/journal-store.js';
 import { activeTraits, disableTrait, revertTrait, mergeSimilarTraits, TRAIT_LIMIT, normalizeLabel } from '../self/traits.js';
 import { readTendencySeed } from '../self/tendency-seed.js';
 import { readDormantTraits, appendDormantTraits, writeDormantTraits, mergeDormantIntoActive, readReconcileState, writeReconcileState } from '../state/dormant-traits.js';
 import { driveSummary } from '../self/drives.js';
 import { settleIdle } from '../self/mood.js';
-import { exportArchive, previewImport, importArchive } from '../data/archive.js';
+import { exportArchive, previewImport, importArchive, SIBLING_NAMES } from '../data/archive.js';
 import { addAlarm, removeAlarm, listAlarms, dueAlarms, markFired, markChecked, localClock } from '../schedule/alarms.js';
 import { timeSlot } from '../decide/presence.js';
+import { queryHistory } from '../memory/history-query.js';
+import { normalizeFocus, startFocus, checkpointFocus, suspendFocus, resumeFocus, releaseFocus, validateFocusRefs, applyReceiptToFocus, formatNextFrom } from '../state/focus.js';
+import { applyLayering } from '../memory/layering.js';
+import { planReflectionWake, planMemoryWake, ReflectionWakeLedger, selfTurnEventIdForWake } from '../self/trigger-policy.js';
+import { readOwnerList, readOwnerLists, addOwnerItem, updateOwnerItem, removeOwnerItem, OWNER_KIND_LABEL } from '../owner/owner-lists.js';
 
 export const COGNITION_SERVICE = 'cognition';
 // 内存队列只负责调度；已确认接收的事件必须先落 events/log.jsonl 再入队。
@@ -55,12 +73,21 @@ export function createCognitionService({
   distillTurn = null,
   extractTurn = null,
   recallMode = 'legacy',
+  recallRouter = false,
+  // 批次 1 临时接线：传入 B-记忆层桥后，事件同时写入 B，history.query 从 B 读。
+  memoryBridge = null,
+  openMemoryBridge = null,
+  startWithMemoryBridge = true,
+  focusWriter = 'legacy',
+  memoryMode = 'legacy',
+  aPropose = null,
+  aModel = null,
+  aAuto = false,
+  aAlarmMinutes = 15,
+  aState = null,
   association = false,
   reflection = false,
   reflectTurn = null,
-  journal = false,
-  journalTurn = null,
-  journalDebounceMs = 8_000,
   autoConsolidate = false,
   personality = false,
   // 启动迁移：behavior.personality.items 为空时采纳包内倾向种子（只采纳一次）。
@@ -75,15 +102,71 @@ export function createCognitionService({
   if (!stateRoot) throw new Error('createCognitionService: 缺少 stateRoot');
 
   const store = injectedStore ?? createStore({ root: stateRoot, clock, lock });
+  let ownsMemoryBridge = false;
+  let memorySwitch = null;
+  const legacyWorkersCanRun = () => !memorySwitch && memoryMode !== 'b';
+  // 批次 1：所有事件落盘都过桥，包含循环内部直接写的出站 speech-out。
+  // recordBridgeEvent 是函数声明，提升到本作用域，可在定义前绑定。
+  let restoreExperienceWriter = null;
+  function connectMemoryBridge() {
+    if (!memoryBridge || restoreExperienceWriter || typeof store.appendExperience !== 'function') return;
+    const appendOriginal = store.appendExperience.bind(store);
+    store.appendExperience = async event => {
+      const out = await appendOriginal(event);
+      try { await recordBridgeEvent(event); } catch { /* 桥失败不影响事件落盘 */ }
+      return out;
+    };
+    restoreExperienceWriter = () => { store.appendExperience = appendOriginal; };
+  }
+  // A 主动引擎：主动判断归 A，执行仍走宿主 onIntent / 待办 / 回执。
+  const aPending = new Map();
+  let aEngine = null;
+  let aTimer = null;
+  let aIdlePromise = null;
+  const effectivePropose = typeof aPropose === 'function'
+    ? aPropose
+    : (typeof aModel === 'function'
+      ? async () => {
+        const decision = normalizeHostDecision(await aModel({
+          focus: memoryBridge?.focusProjection?.() ?? null,
+          now: clock()
+        }));
+        if (!decision || decision.action === 'rest') {
+          const minutes = Number(decision?.reviewMinutes);
+          if (Number.isFinite(minutes) && minutes > 0 && aEngine) {
+            book(aEngine.state, { minutes, now: clock(), reason: 'model-review' });
+            await saveAState();
+            scheduleAAlarm();
+          }
+          return [];
+        }
+        return [{
+          id: decision.id ?? `model-${clock()}`,
+          kind: 'ACT', weight: 1,
+          tool: decision.tool,
+          args: decision.args ?? {},
+          goalText: decision.goalText ?? '模型提议'
+        }];
+      }
+      : null);
+  function startAEngine() {
+    if (typeof effectivePropose !== 'function') return;
+    aEngine = createAEngine({
+      state: aState ?? store.memory?.aState,
+      now: () => clock(),
+      propose: effectivePropose,
+      execute: dispatchAAction,
+    });
+  }
   const resolvedExtractor =
     extractor ??
     (typeof extractTurn === 'function'
-      ? createExtractor({ extractTurn, store, clock, capacity, timeZone, logger })
+      ? createExtractor({ extractTurn, store, clock, capacity, timeZone, logger, canRun: legacyWorkersCanRun })
       : null);
   const resolvedDistiller =
     distiller ??
     (typeof distillTurn === 'function'
-      ? createDistiller({ distillTurn, store, clock, capacity, timeZone, logger })
+      ? createDistiller({ distillTurn, store, clock, capacity, timeZone, logger, canRun: legacyWorkersCanRun })
       : null);
   const resolvedDecide =
     typeof decide === 'function'
@@ -94,6 +177,131 @@ export function createCognitionService({
   const resolvedAssociation = association
     ? createAssociationRuntime({ store, clock, logger })
     : null;
+  // 反思批次去重台账：同步占位（并发只有一路成功）+ memory.json 持久环（重启回放仍拒绝）。
+  let reflectionLedger = null;
+  function reflectionLedgerRef() {
+    if (!reflectionLedger) {
+      const persisted = Array.isArray(store.memory?.reflectionQueuedBatches) ? store.memory.reflectionQueuedBatches : [];
+      reflectionLedger = new ReflectionWakeLedger(persisted);
+    }
+    return reflectionLedger;
+  }
+  function queuedReflectionKeys() {
+    const persisted = Array.isArray(store.memory?.reflectionQueuedBatches) ? store.memory.reflectionQueuedBatches : [];
+    return new Set([...persisted, ...reflectionLedgerRef().snapshot(64)]);
+  }
+  async function rememberReflectionKey(key) {
+    if (!key) return;
+    reflectionLedgerRef().reserve(key);
+    await store.saveMemory(memory => {
+      const list = Array.isArray(memory.reflectionQueuedBatches) ? memory.reflectionQueuedBatches : [];
+      if (!list.includes(key)) memory.reflectionQueuedBatches = list.concat([key]).slice(-64);
+    });
+  }
+
+  // 被拒的唤醒意图：入队失败不等于"该醒的没醒"，保留意图，恢复后按原事件 ID 补排一次。
+  const pendingWakesOf = memory => (Array.isArray(memory?.pendingSelfWakes) ? memory.pendingSelfWakes : []);
+  async function savePendingWake(intent) {
+    await store.saveMemory(memory => {
+      const list = pendingWakesOf(memory).filter(item => item.eventId !== intent.eventId);
+      memory.pendingSelfWakes = list.concat([{ ...intent, attempts: 0, at: clock() }]).slice(-8);
+    });
+  }
+  async function dropPendingWake(eventId) {
+    await store.saveMemory(memory => {
+      memory.pendingSelfWakes = pendingWakesOf(memory).filter(item => item.eventId !== eventId);
+    });
+  }
+
+  let drainingWakes = false;
+  const PENDING_WAKE_WINDOW_MS = 6 * 60 * 60 * 1000; // 待办可自动补排的有效窗口
+
+  /**
+   * 补排被拒的唤醒。
+   * 顺序很重要：占位必须在任何 await 之前，否则两路并发都能越过检查。
+   * 边界：超过窗口的待办不再自动重放，记 self-turn-expired 后清除（避免"证据已清、状态未知"时盲目排一轮）。
+   */
+  async function drainSelfWakes() {
+    if (drainingWakes) return { drained: 0, kept: 0, skipped: 'busy' };
+    drainingWakes = true;
+    let drained = 0;
+    let kept = 0;
+    let expired = 0;
+    let duplicate = 0;
+    try {
+      if (!loop) return { drained: 0, kept: 0, skipped: 'no-cycle' };
+      await ensureReady();
+      const list = pendingWakesOf(store.memory ?? {});
+      if (list.length === 0) return { drained: 0, kept: 0 };
+      for (const intent of list) {
+        const age = clock() - Number(intent.at);
+        if (!Number.isFinite(age) || age > PENDING_WAKE_WINDOW_MS) {
+          await dropPendingWake(intent.eventId);
+          await store.appendActivity({
+            at: clock(), kind: 'self-turn-expired', selfEventId: intent.eventId,
+            age: Number.isFinite(age) ? age : null,
+            ...(intent.causalityKey ? { causalityKey: intent.causalityKey } : {})
+          });
+          expired += 1;
+          continue;
+        }
+        // 我们自己持久化的批次键是"已接受过"的可靠证据：键还在就说明排过，直接清待办、不再排。
+        const queuedKeys = queuedReflectionKeys();
+        if (intent.causalityKey && queuedKeys.has(intent.causalityKey)) {
+          await dropPendingWake(intent.eventId);
+          await store.appendActivity({
+            at: clock(), kind: 'self-turn-duplicate', selfEventId: intent.eventId,
+            causalityKey: intent.causalityKey
+          });
+          duplicate += 1;
+          continue;
+        }
+        const queued = await cycle.queueSelfTurn(intent.reason, {
+          capabilities: capabilityProvider?.() ?? null,
+          ...(intent.hasCue ? { recallCue: intent.recallCue ?? null } : {}),
+          eventId: intent.eventId
+        });
+        if (queued?.accepted && queued?.duplicate) {
+          // 事件日志里已有同 ID 的 done 记录：这是重复确认，不是新补排。
+          await rememberReflectionKey(intent.causalityKey);
+          await dropPendingWake(intent.eventId);
+          await store.appendActivity({
+            at: clock(), kind: 'self-turn-duplicate', selfEventId: intent.eventId,
+            ...(intent.causalityKey ? { causalityKey: intent.causalityKey } : {})
+          });
+          duplicate += 1;
+          continue;
+        }
+        if (queued?.accepted) {
+          await rememberReflectionKey(intent.causalityKey);
+          await dropPendingWake(intent.eventId);
+          await store.appendActivity({ at: clock(), kind: 'self-turn-drained', selfEventId: intent.eventId });
+          drained += 1;
+          continue;
+        }
+        kept += 1;
+        const attempts = (Number(intent.attempts) || 0) + 1;
+        await store.saveMemory(memory => {
+          memory.pendingSelfWakes = pendingWakesOf(memory)
+            .map(item => item.eventId === intent.eventId
+              ? { ...item, attempts, lastReason: String(queued?.reason ?? 'rejected').slice(0, 80) }
+              : item)
+            .filter(item => (Number(item.attempts) || 0) < 3);
+        });
+        if (attempts >= 3) {
+          // 放弃记录留在活动日志里，不依赖会被过滤掉的待办字段。
+          await store.appendActivity({
+            at: clock(), kind: 'self-turn-abandoned', selfEventId: intent.eventId,
+            attempts, lastReason: String(queued?.reason ?? 'rejected').slice(0, 80)
+          });
+        }
+      }
+    } finally {
+      drainingWakes = false;
+    }
+    return { drained, kept, expired, duplicate };
+  }
+
   // 反思先于 cycle 创建，这里用引用在提交后把"内在状态变了"转成一次自触发回合。
   let cycleRef = null;
   const resolvedReflector =
@@ -103,19 +311,74 @@ export function createCognitionService({
           store,
           clock,
           logger,
+          canRun: legacyWorkersCanRun,
           onCommitted: async info => {
             if (!cycleRef || !Array.isArray(info?.insights) || info.insights.length === 0) return;
             // 反思之后，沉底里如果有同义条目，把证据并回来（沉底回升）。
             try { await promoteDormantNow(); } catch (error) { logger?.warn?.('[cognition] 沉底回升失败', { error: error?.message }); }
-            await cycleRef.queueSelfTurn('你想明白了一件事');
+            // 2026-12-01：一批一轮。第一人称说明进 reason，标题单独作 recallCue 供检索；
+            // 同一 batchId 用过即记住，避免回调重试/重启回放再排一次。
+            const ledger = reflectionLedgerRef();
+            const plan = planReflectionWake({
+              batchId: info?.batchId,
+              titles: info.insights.map(row => row?.title),
+              queuedKeys: ledger.keys
+            });
+            if (!plan.queue) {
+              await store.appendActivity({
+                at: clock(),
+                kind: 'self-turn-skipped',
+                reason: 'reflection',
+                detail: plan.skipped ?? 'not-queued',
+                ...(plan.key ? { causalityKey: plan.key } : {})
+              });
+              return;
+            }
+            // 同步占位：并发两路只有一路拿到键。入队被拒时释放，保持可重试。
+            if (!ledger.reserve(plan.key)) {
+              await store.appendActivity({
+                at: clock(),
+                kind: 'self-turn-skipped',
+                reason: 'reflection',
+                detail: 'batch-reserved',
+                ...(plan.key ? { causalityKey: plan.key } : {})
+              });
+              return;
+            }
+            const queued = await cycleRef.queueSelfTurn(plan.reason, {
+              capabilities: capabilityProvider?.() ?? null,
+              // null 表示"明确没有线索"：wakeQueryOf 会返回空串并跳过检索，而不是回落到提示语。
+              recallCue: plan.recallCue,
+              // 稳定事件 ID：同批重排仍是同一个 id，交给事件日志去重。
+              eventId: selfTurnEventIdForWake({ batchId: info?.batchId })
+            });
+            if (!queued?.accepted) {
+              ledger.release(plan.key);
+              // 保留可恢复意图：恢复后按原事件 ID 补排一次，无需重跑反思或重写 insight。
+              await savePendingWake({
+                eventId: selfTurnEventIdForWake({ batchId: info?.batchId }),
+                reason: plan.reason,
+                recallCue: plan.recallCue,
+                hasCue: true,
+                causalityKey: plan.key
+              });
+              await store.appendActivity({
+                at: clock(),
+                kind: 'self-turn-rejected',
+                reason: 'reflection',
+                detail: String(queued?.reason ?? 'enqueue-rejected').slice(0, 120),
+                ...(plan.key ? { causalityKey: plan.key } : {})
+              });
+              return;
+            }
+            await rememberReflectionKey(plan.key);
           }
         })
       : null;
-  const resolvedJournal = journal && typeof journalTurn === 'function'
-    ? createDailyJournal({ store, journalTurn, now: clock, debounceMs: journalDebounceMs, logger })
-    : null;
-  const cycle = loop
-    ? createCycle({
+  let cycle = null;
+  function startCycle() {
+    if (!loop) return;
+    cycle = createCycle({
         store,
         clock,
         onIntent,
@@ -128,16 +391,20 @@ export function createCognitionService({
         fallbackText,
         logger,
         recallMode,
-        ...(resolvedExtractor ? { extractor: resolvedExtractor } : {}),
+        recallRouter,
+        memoryBridge,
+        memoryMode,
+        proactiveOwner: aEngine ? 'a' : null,
+        focusProvider: focusWriter === 'b' ? () => memoryBridge?.focusProjection?.() : null,
+        ...(resolvedExtractor && memoryMode !== 'b' ? { extractor: resolvedExtractor } : {}),
         ...(resolvedDistiller ? { distiller: resolvedDistiller } : {}),
         ...(resolvedAssociation ? { association: resolvedAssociation } : {}),
         ...(resolvedReflector ? { reflection: resolvedReflector } : {}),
-        ...(resolvedJournal ? { journal: resolvedJournal } : {}),
-        personality,
+            personality,
         ...(resolvedDecide ? { decide: resolvedDecide } : {})
-      })
-    : null;
-  cycleRef = cycle;
+      });
+    cycleRef = cycle;
+  }
   const pending = [];
   let eventLog = new Map();
   let recent = new Set();
@@ -153,6 +420,11 @@ export function createCognitionService({
 
   async function init() {
     await store.ensure();
+    await prepareMemoryBackend();
+    connectMemoryBridge();
+    if (memoryMode !== 'b' && memoryMigration?.status !== 'fallback') await migrateMemoryLayering();
+    startAEngine();
+    startCycle();
     // V-A-E 开机结算：关机期间只做自然平复与精力恢复，不模拟活动。
     // 迁移只对旧版 affect（version < 2）发生一次，日志也只记一次。
     let affectMigratedFrom = null;
@@ -191,18 +463,11 @@ export function createCognitionService({
       await writeIdentity({ ...identity, source: 'config' });
     }
     await cycle?.hydrate?.();
-    resolvedExtractor?.catchUp?.();
-    if (resolvedJournal) {
-      void Promise.resolve()
-        .then(() => resolvedJournal.archiveNow())
-        .catch(error => logger?.warn?.('[cognition] 日记归档启动失败', { error: error?.message }));
-    }
-    if (resolvedReflector) {
-      // 启动补一次：只看未处理的 turn episode；没有就零模型调用退出。
-      void Promise.resolve()
-        .then(() => resolvedReflector.processNow())
-        .catch(error => logger?.warn?.('[cognition] 反思补跑失败', { error: error?.message }));
-    }
+    if (memoryMode !== 'b') resolvedExtractor?.catchUp?.();
+    // 2026-11-29 移除：启动补跑反思。
+    // 原因：正常关闭前她都已经不活动，补跑补不到真有用的对话，却会提交新的"感悟"
+    // 并触发"你想明白了一件事"的自发回合，于是每次重启她都被叫醒一次。
+    // 反思仍然在正常回合里由 cycle 入队触发，这条只影响"重启时补一次"。
     if (pending.length > 0) scheduleDrain();
     if (alarmEnabled) startAlarms();
   }
@@ -261,16 +526,17 @@ export function createCognitionService({
     if (!cycle || typeof cycle.queueSelfTurn !== 'function') return;
     if (event.type === 'self-turn' || event.type === 'tool-result') return;
     const fresh = store.memory.memories.filter(row => !beforeIds.has(row.id));
-    const hit = fresh.find(row =>
-      ['fact', 'insight', 'inference', 'uncertain'].includes(row?.kind)
-      && row?.source?.level !== 'action-result'
-      && row?.source?.level !== 'observation'
-      && row?.source?.channel !== 'tool'
-    );
-    if (!hit) return;
-    await cycle.queueSelfTurn(`新记忆：${String(hit.title ?? '').slice(0, 60)}`, {
-      capabilities: capabilityProvider?.() ?? null
-    });
+    // 2026-12-01：先按批次键去重与 staged 过滤，再按来源过滤；反思派生条目交给 onCommitted。
+    // 理由改成第一人称；标题已在 reason 里，所以不再额外传 recallCue（走旧事件回落路径）。
+    const keys = queuedReflectionKeys();
+    for (const row of fresh) {
+      const plan = planMemoryWake({ row, queuedKeys: keys });
+      if (!plan.queue) continue;
+      await cycle.queueSelfTurn(plan.reason, {
+        capabilities: capabilityProvider?.() ?? null
+      });
+      return;
+    }
   }
 
   async function checkAlarms() {
@@ -282,7 +548,11 @@ export function createCognitionService({
     const due = dueAlarms(state, { now, timeZone });
     if (due.length === 0) {
       await store.saveAlarms(current => markChecked(current, { now }));
-      return { fired: [] };
+      return {
+      healed,
+      walKept: compacted?.kept ?? null,
+      walDropped: compacted?.dropped ?? null,
+      logsRemoved: pruned?.removed ?? null, fired: [] };
     }
     const latest = due.slice().sort((a, b) => b.time.localeCompare(a.time))[0];
     await store.saveAlarms(current => markFired(current, latest.id, { now, timeZone }));
@@ -322,6 +592,64 @@ export function createCognitionService({
     if (!result.ok) return result;
     await store.saveAlarms(() => result.state);
     return { ok: true, removed: String(input.id ?? '') };
+  }
+
+  // ---- 约定与偏好（她自己维护的两份清单）----
+  const ownerSummary = () => {
+    const lists = readOwnerLists(stateRoot);
+    return {
+      rules: { label: OWNER_KIND_LABEL.rules, items: lists.rules.items, count: lists.rules.items.length },
+      preferences: { label: OWNER_KIND_LABEL.preferences, items: lists.preferences.items, count: lists.preferences.items.length }
+    };
+  };
+
+  async function ownerToolList(input = {}) {
+    await ensureReady();
+    const kind = String(input.kind ?? '').trim();
+    const all = ownerSummary();
+    if (kind === 'rules') return { ok: true, ...all.rules, kind: 'rules' };
+    if (kind === 'preferences') return { ok: true, ...all.preferences, kind: 'preferences' };
+    return { ok: true, ...all };
+  }
+
+  function ownerFeedback(kind, extra) {
+    const all = ownerSummary();
+    const list = kind === 'rules' ? all.rules : all.preferences;
+    return { ...extra, list: { kind, label: list.label, count: list.count, items: list.items.map(row => ({ id: row.id, text: row.text })) } };
+  }
+
+  async function ownerToolAdd(input = {}) {
+    await ensureReady();
+    const kind = String(input.kind ?? '').trim();
+    const result = addOwnerItem(stateRoot, kind, { text: input.text, evidence: input.evidence, now: clock() });
+    if (!result.ok) return result;
+    return ownerFeedback(kind, { ok: true, added: result.item });
+  }
+
+  async function ownerToolUpdate(input = {}) {
+    await ensureReady();
+    const kind = String(input.kind ?? '').trim();
+    const result = updateOwnerItem(stateRoot, kind, { id: input.id, text: input.text, evidence: input.evidence, note: input.note, now: clock() });
+    if (!result.ok) return result;
+    return ownerFeedback(kind, { ok: true, updated: result.item });
+  }
+
+  async function ownerToolRemove(input = {}) {
+    await ensureReady();
+    const kind = String(input.kind ?? '').trim();
+    const result = removeOwnerItem(stateRoot, kind, { id: input.id, reason: input.reason, now: clock() });
+    if (!result.ok) return result;
+    return ownerFeedback(kind, { ok: true, removed: result.removed });
+  }
+
+  // 注入用：只读两份清单（不含引用/时间/次数）
+  async function ownerLists() {
+    await ensureReady();
+    const lists = readOwnerLists(stateRoot);
+    return {
+      rules: lists.rules.items.map(row => String(row.text ?? '')).filter(Boolean),
+      preferences: lists.preferences.items.map(row => String(row.text ?? '')).filter(Boolean)
+    };
   }
 
   // 老布局 <root>/diary → 新布局 <root>/documents/diary（统一文档根）。
@@ -449,7 +777,11 @@ export function createCognitionService({
   // 反思提交后调用：把沉底里同义的倾向证据并回活跃池；有空位时让沉底条目回来。
   async function promoteDormantNow() {
     if (!store.behavior?.personality) return { status: 'noop' };
-    const dormant = await readDormantTraits(store.root);
+    const dormantRaw = await readDormantTraits(store.root);
+    if (dormantRaw.length === 0) return { status: 'noop' };
+    // 2026-11-30：已经晋升成人设的标签，不再从沉底复活（否则会和人设双记账）。
+    const evolvedForDormant = await readEvolved(store.root);
+    const dormant = dormantRaw.filter(row => !matchEvolved(evolvedForDormant.entries, row.label));
     if (dormant.length === 0) return { status: 'noop' };
     const result = mergeDormantIntoActive(store.behavior.personality.items ?? [], dormant, { limit: TRAIT_LIMIT });
     if (result.merged.length === 0 && result.promoted.length === 0) return { status: 'noop' };
@@ -481,9 +813,131 @@ export function createCognitionService({
     return reconcileTendencyLibrary({ force: force === true });
   }
 
+  // 旧版 memory.json 没有 subject/temporalScope/traceLevel；升级后首次启动补齐并留备份。
+  async function migrateMemoryLayering() {
+    const rows = store.memory?.memories;
+    const missing = rows?.filter(row => row && !(row.subject && row.temporalScope && row.traceLevel)) ?? [];
+    if (!missing.length) return;
+    try {
+      const file = join(stateRoot, 'memory.json');
+      if (existsSync(file)) copyFileSync(file, join(stateRoot, `memory.json.bak-layering-${Date.now()}`));
+    } catch (error) {
+      logger?.warn?.('[cognition] 分层备份失败，保留旧档', { error: error?.message });
+      return;
+    }
+    await store.saveMemory(() => {
+      for (const row of missing) Object.assign(row, applyLayering(row, { now: clock() }));
+    });
+    logger?.info?.('[cognition] 旧记忆已补齐分层字段', { rows: missing.length });
+  }
+
+  let memoryMigration = null;
+  async function migrateToMemoryBridge(bridge, { working }) {
+    const rows = store.memory.memories;
+    const focus = normalizeFocus(store.memory.focus);
+    if (rows.length || focus) {
+        const file = join(stateRoot, 'memory.json');
+        const snapshot = JSON.stringify({ rows, focus });
+        const fingerprint = createHash('sha256').update(snapshot).digest('hex').slice(0, 16);
+        const backup = join(stateRoot, `memory.json.bak-b-import-${fingerprint}`);
+        if (!existsSync(backup)) copyFileSync(file, backup);
+        const backedUp = JSON.parse(readFileSync(backup, 'utf8').replace(/^\uFEFF/, ''));
+        if (JSON.stringify({ rows: backedUp.memories, focus: normalizeFocus(backedUp.focus) }) !== snapshot) {
+          throw new Error('旧记忆备份校验失败');
+        }
+    }
+    const result = bridge.importLegacy(rows, {
+      records: await store.readExperience(),
+      episodes: store.memory.episodes,
+      now: clock()
+    });
+    if (!result?.ok) throw new Error(result?.error ?? 'import-failed');
+    if (working) bridge.importLegacyFocus?.(focus);
+    return { status: 'ready', ...result };
+  }
+
+  function recordMigrationFailure(error) {
+    memoryMigration = { status: 'fallback', error: String(error?.message ?? error).slice(0, 200) };
+    logger?.warn?.('[cognition] 旧记忆导入 B 失败，继续使用旧库', memoryMigration);
+  }
+
+  // 启动时先准备记忆，再创建循环。失败时整个进程保留旧记忆路径。
+  async function prepareMemoryBackend() {
+    if (store.memory.memoryBackendPreference === 'b') {
+      memoryMode = 'b';
+      focusWriter = 'b';
+      startWithMemoryBridge = true;
+    }
+    try {
+      if (!memoryBridge && startWithMemoryBridge && openMemoryBridge) {
+        memoryBridge = openMemoryBridge({ working: focusWriter === 'b' });
+        ownsMemoryBridge = true;
+      }
+      if (typeof memoryBridge?.importLegacy !== 'function') return;
+      memoryMigration = await migrateToMemoryBridge(memoryBridge, { working: focusWriter === 'b' });
+      if (memoryMigration.imported || memoryMigration.linked) logger?.info?.('[cognition] 旧记忆已导入 B', memoryMigration);
+    } catch (error) {
+      if (ownsMemoryBridge) memoryBridge?.close?.();
+      ownsMemoryBridge = false;
+      memoryBridge = null;
+      memoryMode = 'legacy';
+      focusWriter = 'legacy';
+      recordMigrationFailure(error);
+    }
+  }
+
+  async function activateBMemory() {
+    let bridge;
+    try {
+      await Promise.all([
+        aIdlePromise, resolvedExtractor?.idle?.(), resolvedDistiller?.idle?.(), resolvedReflector?.idle?.()
+      ]);
+      bridge = openMemoryBridge({ working: true });
+      const result = await migrateToMemoryBridge(bridge, { working: true });
+      const previous = store.memory.memoryBackendPreference;
+      try {
+        await store.saveMemory(memory => { memory.memoryBackendPreference = 'b'; });
+      } catch (error) {
+        if (previous === undefined) delete store.memory.memoryBackendPreference;
+        else store.memory.memoryBackendPreference = previous;
+        throw error;
+      }
+      const previousBridge = ownsMemoryBridge ? memoryBridge : null;
+      memoryBridge = bridge;
+      ownsMemoryBridge = true;
+      memoryMode = 'b';
+      focusWriter = 'b';
+      memoryMigration = result;
+      cycle?.useBMemory(bridge);
+      connectMemoryBridge();
+      try { previousBridge?.close?.(); } catch (error) {
+        logger?.warn?.('[cognition] 关闭前一个记忆连接失败', { error: error?.message });
+      }
+      return { ...result, mode: 'b' };
+    } catch (error) {
+      try { bridge?.close?.(); } catch { /* 保留原迁移错误 */ }
+      recordMigrationFailure(error);
+      return { ok: false, mode: memoryMode, error: memoryMigration.error };
+    }
+  }
+
+  async function switchToBMemory() {
+    await ensureReady();
+    if (disposed) throw new Error('认知内核已关闭');
+    if (memoryMode === 'b') return { ok: true, mode: 'b', alreadyActive: true };
+    if (!openMemoryBridge) return { ok: false, mode: memoryMode, error: '此实例未提供 B 库' };
+    if (!memorySwitch) {
+      memorySwitch = Promise.withResolvers();
+      scheduleDrain();
+    }
+    return memorySwitch.promise;
+  }
+
   async function ensureReady() {
-    migrateDiaryLayout();
-    if (!readyPromise) readyPromise = init();
+    if (!readyPromise) {
+      migrateDiaryLayout();
+      readyPromise = init();
+    }
     return readyPromise;
   }
 
@@ -496,7 +950,18 @@ export function createCognitionService({
     if (running) return;
     running = true;
     try {
-      while (pending.length > 0) {
+      while (memorySwitch || pending.length > 0) {
+        if (memorySwitch) {
+          const job = memorySwitch;
+          const result = await activateBMemory();
+          memorySwitch = null;
+          if (!result.ok) {
+            resolvedExtractor?.catchUp?.();
+            resolvedDistiller?.resume?.();
+          }
+          job.resolve(result);
+          continue;
+        }
         const event = pending.shift();
         const known = eventLog.get(event.id);
         if (known?.status === 'done') {
@@ -511,6 +976,7 @@ export function createCognitionService({
           await store.appendEventRecord(event, { status: 'done' });
           eventLog.set(event.id, { status: 'done', event, detail: { attempts } });
           processed += 1;
+          try { await drainSelfWakes(); } catch (error) { logger?.warn?.('[cognition] 补排被拒唤醒失败', { error: error?.message }); }
         } catch (error) {
           failures += 1;
           const nextAttempts = attempts + 1;
@@ -544,7 +1010,8 @@ export function createCognitionService({
       }
     } finally {
       running = false;
-      if (pending.length === 0) {
+      if (memorySwitch) scheduleDrain();
+      if (!memorySwitch && pending.length === 0) {
         const waiters = idleWaiters;
         idleWaiters = [];
         for (const resolve of waiters) resolve();
@@ -552,7 +1019,187 @@ export function createCognitionService({
     }
   }
 
+  async function recordBridgeEvent(event) {
+    if (!memoryBridge) return;
+    let recorded = false;
+    let terminal = false;
+    try {
+      const bridged = memoryBridge.record(event, { scope: event.channel });
+      recorded = bridged?.ok === true && (bridged.stored === true || bridged.reused === true);
+      terminal = bridged?.conflict === true || Boolean(bridged?.skipped)
+        || bridged?.error === 'empty-text' || bridged?.error === 'event-id-required';
+      if (bridged?.conflict) {
+        logger?.warn?.('[cognition] 记忆桥冲突：同 eventId 不同内容', { eventId: event.id });
+        await store.appendActivity({ at: event.at, kind: 'memory-bridge-conflict', eventId: event.id }).catch(() => {});
+      }
+    } catch (error) {
+      logger?.warn?.('[cognition] 记忆桥写入失败', { error: String(error?.message ?? error).slice(0, 200) });
+    }
+    if (!recorded && !terminal) {
+      await queueMemoryBridgePending(event).catch(() => {});
+      await store.appendActivity({ at: event.at, kind: 'memory-bridge-pending', eventId: event.id }).catch(() => {});
+    }
+    // 规则门（零模型）：明确承诺/更正直接进 B，不触发模型。
+    if (recorded && typeof memoryBridge.remember === 'function') {
+      try {
+        const remembered = memoryBridge.remember(event);
+        if (remembered?.admitted) await store.appendActivity({ at: event.at, kind: 'memory-bridge-admitted', eventId: event.id }).catch(() => {});
+        if (remembered?.corrected) await store.appendActivity({ at: event.at, kind: 'memory-bridge-corrected', eventId: event.id }).catch(() => {});
+      } catch (error) {
+        logger?.warn?.('[cognition] 规则门写入失败', { error: String(error?.message ?? error).slice(0, 200) });
+      }
+    }
+  }
+
+  async function saveAState() {
+    if (!aEngine) return;
+    await store.saveMemory(memory => { memory.aState = aEngine.state; });
+  }
+
+  async function dispatchAAction(act, done) {
+    const activityId = String(act?.id ?? '').trim();
+    if (!activityId) return;
+    const correlationId = `a:${activityId}`;
+    aPending.set(correlationId, done);
+    const intent = {
+      type: 'invoke',
+      tool: act.tool,
+      args: act.args ?? {},
+      intentId: activityId,
+      correlationId,
+      at: clock()
+    };
+    await store.appendPendingAction({
+      actionId: correlationId, correlationId, intent,
+      event: { id: `a:${activityId}`, type: 'self-turn', at: clock() },
+      status: 'pending', createdAt: clock()
+    });
+    try { cycle?.registerPending?.({ actionId: correlationId, correlationId, intent, event: { id: `a:${activityId}`, type: 'self-turn', at: clock() }, status: 'pending' }); } catch { /* ignore */ }
+    try { await onIntent?.(intent); } catch { /* 宿主不受理时保留待办 */ }
+    await store.appendActivity({ at: clock(), kind: 'a-dispatched', activityId, correlationId, tool: act.tool ?? null });
+    await saveAState();
+  }
+
+  async function aIdle() {
+    await ensureReady();
+    if (!aEngine || disposed || memorySwitch) return null;
+    if (aIdlePromise) return aIdlePromise;
+    aIdlePromise = (async () => {
+      const result = await aEngine.idle();
+      await saveAState();
+      scheduleAAlarm();
+      return result;
+    })().finally(() => { aIdlePromise = null; });
+    return aIdlePromise;
+  }
+
+  function scheduleAAlarm() {
+    if (!aEngine || aTimer || disposed) return;
+    const st = aEngine.state;
+    if (!st?.pendingAlarm) return; // 只有她明确约了才醒；休息本身不自动安排下一次
+    const due = dueOf(st, clock());
+    if (!due?.alarm) return;
+    const delay = Math.max(0, Number(due.alarm.dueAt) - clock());
+    aTimer = setTimeout(() => {
+      aTimer = null;
+      if (memorySwitch) {
+        memorySwitch.promise.then(scheduleAAlarm);
+        return;
+      }
+      try { consume(st); } catch { /* ignore */ }
+      aIdle().catch(() => {});
+    }, delay);
+    aTimer.unref?.();
+  }
+
+  async function aBook({ minutes = 15, dueAt = null, reason = 'self-review' } = {}) {
+    await ensureReady();
+    if (!aEngine) return null;
+    const booked = dueAt
+      ? (aEngine.state.pendingAlarm = { dueAt: Number(dueAt), minutes: 0, scope: 'self', bookedAt: clock(), raw: '', reason, recovery: false })
+      : book(aEngine.state, { minutes, now: clock(), reason });
+    await saveAState();
+    if (aTimer) { clearTimeout(aTimer); aTimer = null; }
+    scheduleAAlarm();
+    return booked;
+  }
+
+  async function aStatus() {
+    await ensureReady();
+    return aEngine ? { state: aEngine.stateName, pendingAlarm: aEngine.state.pendingAlarm ?? null } : null;
+  }
+
+  async function retryMemoryBridgePending() {
+    if (!memoryBridge) return;
+    const list = Array.isArray(store.memory?.memoryBridgePending) ? store.memory.memoryBridgePending : [];
+    if (!list.length) return;
+    const remain = [];
+    for (const item of list) {
+      try {
+        const r = memoryBridge.record(item.event, { scope: item.event?.channel });
+        if (r?.ok && (r.stored || r.reused)) {
+          // 补写成功后走同一套准入规则：承诺/偏好/更正不能只补原话。
+          try { if (typeof memoryBridge.remember === 'function') memoryBridge.remember(item.event); } catch { /* 规则失败不影响原话 */ }
+          continue;
+        }
+        if (r?.conflict || r?.skipped) continue;
+      } catch { /* 保留待办，下次事件再试 */ }
+      remain.push({ ...item, attempts: (item.attempts || 0) + 1 });
+    }
+    await store.saveMemory(memory => { memory.memoryBridgePending = remain; });
+  }
+
+  async function queueMemoryBridgePending(event) {
+    await store.saveMemory(memory => {
+      const list = Array.isArray(memory.memoryBridgePending) ? memory.memoryBridgePending : [];
+      if (!list.some(item => item.eventId === event.id)) {
+        list.push({ eventId: event.id, event, at: event.at, attempts: 0 });
+      }
+      memory.memoryBridgePending = list.slice(-200);
+    });
+  }
+
   async function process(event) {
+    // 一轮内多次状态改动合并成一次落盘（回合结束 flush）。
+    try { store.beginCoalesce?.(); } catch { /* 老 store 没有这个接口 */ }
+    try {
+      return await processEvent(event);
+    } finally {
+      try { await store.flushCoalesce?.(); } catch (error) { logger?.warn?.('[cognition] 状态落盘失败', { error: error?.message }); }
+      // 聊天回合结束 → 把闲置边沿交给 A；A 自己决定做/停。
+      if (event.type === 'owner-message' && aEngine && !disposed) {
+        try { await aIdle(); } catch (error) { logger?.warn?.('[cognition] A 闲置判断失败', { error: error?.message }); }
+      }
+    }
+  }
+
+  async function processEvent(event) {
+    // 自触发维护：不再依赖外部 maintenance 事件（实测线上从未有人投过）。
+    // 失败必须留痕：否则只会看到"维护就是不跑"，查不到原因。
+    try {
+      const last = Number(store.memory?.counters?.lastMaintenanceAt) || 0;
+      const nowMs = Number(event.at) || clock();
+      if (!last || nowMs - last >= MAINTENANCE_INTERVAL_MS) {
+        try {
+          await maintain({ now: nowMs });
+          await store.saveMemory(memory => {
+            memory.counters.lastMaintenanceError = null;
+            memory.counters.lastMaintenanceTriedAt = nowMs;
+          });
+        } catch (error) {
+          const message = String(error?.message ?? error).slice(0, 300);
+          logger?.error?.('[cognition] 自触发维护失败', { error: message });
+          await store.saveMemory(memory => {
+            memory.counters.lastMaintenanceTriedAt = nowMs;
+            memory.counters.lastMaintenanceError = message;
+          }).catch(() => {});
+          await store.appendActivity({ at: nowMs, kind: 'maintenance-failed', error: message }).catch(() => {});
+        }
+      }
+    } catch (error) {
+      logger?.error?.('[cognition] 维护触发失败', { error: String(error?.message ?? error).slice(0, 200) });
+    }
+    await retryMemoryBridgePending();
     await store.appendExperience(event);
     await store.appendActivity({
       at: event.at,
@@ -568,16 +1215,106 @@ export function createCognitionService({
     });
     if (event.type === 'maintenance') {
       try {
-        await maintain({ now: event.at });
+        await maintain({
+          now: event.at,
+          receipts: Array.isArray(event?.payload?.receipts) ? event.payload.receipts : []
+        });
       } catch (error) {
         logger?.error?.('[cognition] 维护失败', { eventId: event.id, error: error?.message });
       }
       return;
     }
+    // D3：用户插话时挂起当前活动；说"继续/接着"时沿同一活动 ID 恢复。
+    const bFocus = focusWriter === 'b' ? memoryBridge?.focusProjection?.() : null;
+    if (event.type === 'owner-message' && (bFocus || store.memory?.focus)) {
+      const text = String(event.payload?.text ?? '');
+      const RESUME_CUE = /(继续|接着|回到刚才|刚才那个|接着说)/;
+      try {
+        if (focusWriter === 'b') {
+          if (bFocus) {
+            if (RESUME_CUE.test(text)) memoryBridge.resumeActivity({ activityId: bFocus.activityId, at: clock() });
+            else if (bFocus.status === 'active') memoryBridge.suspendActivity({ activityId: bFocus.activityId, at: clock() });
+          }
+        } else {
+          await store.saveMemory(memory => {
+            if (!memory.focus) return;
+            if (RESUME_CUE.test(text)) {
+              // 恢复时重新校验引用：已删除的引用丢弃，再沿同一活动 ID 恢复。
+              const checked = validateFocusRefs(memory.focus, memory.memories);
+              if (checked) memory.focus = { ...checked, status: 'active', resumedAt: clock(), updatedAt: clock() };
+            } else if (memory.focus.status === 'active') {
+              suspendFocus(memory, { now: clock() });
+            }
+          });
+        }
+      } catch (error) {
+        logger?.warn?.('[cognition] focus 状态更新失败', { error: error?.message });
+      }
+    }
     if (cycle) {
       const beforeMemoryIds = new Set(store.memory.memories.map(row => row.id));
       try {
         const result = await cycle.run(event);
+        if (aEngine && event.type === 'tool-result') {
+          const cid = String(event.payload?.correlationId ?? '');
+          const done = cid ? aPending.get(cid) : null;
+          if (done) {
+            aPending.delete(cid);
+            try { await done({ ok: event.payload?.ok === true, result: event.payload?.result ?? {} }); } catch { /* A 结算失败不阻断宿主 */ }
+            await saveAState();
+          } else if (aEngine && cid.startsWith('a:')) {
+            // 重启后没有内存回调，但 A 的 pending 还在：按活动 ID 结算一次。
+            try { await aEngine.receipt({ activityId: cid.slice(2), ok: event.payload?.ok === true, result: event.payload?.result ?? {} }); } catch { /* ignore */ }
+            await saveAState();
+          }
+          scheduleAAlarm();
+        }
+        // D3：观看类回执自动记录进度；视频编号从**匹配的工具调用**里取。
+        if (event.type === 'tool-result') {
+          try {
+            let videoId = null;
+            const correlationId = String(event.payload?.correlationId ?? '');
+            if (correlationId) {
+              const records = await store.readExperience();
+              const call = records.find(record => record?.event?.type === 'tool-call'
+                && (record?.event?.id === correlationId || record?.event?.payload?.correlationId === correlationId));
+              const callPayload = call?.event?.payload ?? {};
+              videoId = String(callPayload.target ?? callPayload.args?.videoId ?? callPayload.args?.bvid
+                ?? callPayload.args?.id ?? callPayload.videoId ?? '').trim() || null;
+            }
+            if (!videoId) videoId = String(event.payload?.target ?? event.payload?.result?.videoId ?? '').trim() || null;
+            if (focusWriter === 'b') {
+              let proj = memoryBridge?.focusProjection?.();
+              const next = event.payload?.result?.nextFrom;
+              if (next !== undefined && next !== null && String(next).trim() !== '') {
+                // 没有活动时按视频自动开一条观看活动：否则第一条回执只会被
+                // "activity-missing" 丢掉，检查点永远写不进 B 工作记忆。
+                if (!proj && videoId && typeof memoryBridge.startActivity === 'function') {
+                  const activityId = `watch-${String(videoId).slice(0, 40)}-${Number(event.at) || Date.now()}`;
+                  memoryBridge.startActivity({
+                    activityId,
+                    goal: `看 ${videoId}`,
+                    videoId,
+                    at: event.at
+                  });
+                  proj = memoryBridge?.focusProjection?.();
+                }
+                if (proj) {
+                  memoryBridge.applyWatchReceipt({
+                    activityId: proj.activityId,
+                    videoId,
+                    checkpoint: `看到 ${formatNextFrom(next)}`,
+                    at: event.at
+                  });
+                }
+              }
+            } else {
+              await store.saveMemory(memory => applyReceiptToFocus(memory, event, { videoId }));
+            }
+          } catch (error) {
+            logger?.warn?.('[cognition] 自动记录检查点失败', { error: error?.message });
+          }
+        }
         await maybeInitiateFromMemory(event, beforeMemoryIds).catch(error => {
           logger?.warn?.('[cognition] 内在触发失败', { error: error?.message });
         });
@@ -596,12 +1333,60 @@ export function createCognitionService({
     }
   }
 
-  // 维护只由 maintenance 事件触发；内核不自带定时器，宿主维护窗口到点才投事件。
-  async function maintain({ now = clock() } = {}) {
+  // 维护：maintenance 事件触发，或内核自触发（距上次超过 MAINTENANCE_INTERVAL_MS）。
+  const MAINTENANCE_INTERVAL_MS = 24 * 3600_000;
+  const WAL_STALE_MS = 3600_000;
+
+  // WAL 自愈：只接受"可证明结算"的证据。
+  // 2026-12-01 收紧（ChatGPT 015）：
+  //   - 外部回执**不能单独**结算；必须有本地处理记录（`processedActionIds`）；
+  //   - 待办已有 correlationId 时，回执缺该字段或不一致都判为证据不足；
+  //   - 原始 ok:true 交给正常回执处理流程，不在这里终结待办。
+  async function healStalePendingActions({ now = clock(), receipts = [] } = {}) {
+    const pending = await store.readPendingActions();
+    const settled = new Map();
+    for (const receipt of receipts) {
+      if (!receipt || typeof receipt.actionId !== 'string') continue;
+      if (receipt.settled === true || receipt.ok === true) settled.set(receipt.actionId, receipt);
+    }
+    const processed = new Set(Array.isArray(store.memory?.processedActionIds) ? store.memory.processedActionIds : []);
+    const healed = [];
+    for (const entry of pending) {
+      const at = Number(entry?.at ?? entry?.createdAt) || 0;
+      if (!at || now - at < WAL_STALE_MS) continue;
+      // 1) 本地已处理是结算的必要条件。
+      if (!processed.has(entry.actionId)) continue;
+      // 2) 待办带 correlationId 时，任何外部回执必须身份一致；缺字段也算证据不足。
+      const receipt = settled.get(entry.actionId);
+      if (receipt && entry.correlationId) {
+        const identityOk = typeof receipt.correlationId === 'string'
+          && receipt.correlationId === entry.correlationId;
+        if (!identityOk) continue;
+      }
+      await store.appendPendingResolved({
+        actionId: entry.actionId,
+        correlationId: entry.correlationId ?? entry.actionId,
+        outcome: 'resolved',
+        backfilled: true
+      });
+      healed.push(entry.actionId);
+    }
+    return healed;
+  }
+
+  async function maintain({ now = clock(), receipts = [] } = {}) {
     const plan = planMaintenance(store.memory.memories, {
       now,
       capacity,
-      diaryIndex: store.memory.diaryIndex
+      // 用真实日记索引（memory.diaryIndex 是迁移前的旧索引，只剩 1 条），
+    // 否则"日记里引用过的记忆"会被当普通记忆归档掉。
+    diaryIndex: (() => {
+      try {
+        const entries = readDiaryIndex(store.root)?.entries;
+        if (Array.isArray(entries) && entries.length > 0) return entries;
+      } catch { /* 读不到就用旧值 */ }
+      return store.memory.diaryIndex;
+    })()
     });
     const result = plan.archive.length
       ? await store.archiveMemories(plan.archive, { at: now })
@@ -622,17 +1407,82 @@ export function createCognitionService({
       proposals = planProposals(memory.memories, { now });
       memory.proposals = proposals;
     });
+    let promoted = [];
+    let historyArchived = 0;
     await store.appendActivity({
       at: now,
       kind: 'maintenance',
       archived: result.archived.length,
       proposals: proposals.length,
-      deduped: dedupe.length
+      deduped: dedupe.length,
+      ...(promoted.length > 0 ? { promoted: promoted.length } : {}),
+      ...(historyArchived > 0 ? { historyArchived } : {})
     });
+    for (const row of promoted) {
+      await store.appendActivity({ at: now, kind: 'persona-promoted', id: row.id, label: row.label });
+    }
+
+    // 人设演化（2026-11-30）：支持数达标的倾向晋升为人设条目。
+    promoted = [];
+    try {
+      const evolved = await readEvolved(store.root);
+      const plan = planPromotions(store.behavior.personality?.items ?? [], evolved, { now });
+      if (plan.length > 0) {
+        const applied = applyPromotions(store.behavior.personality, evolved, plan, { now });
+        await store.saveBehavior(behavior => { behavior.personality = applied.personality; });
+        await writeEvolved(store.root, applied.evolved);
+        await appendPersonaTraitArchive(store.root, applied.archived, { now });
+        promoted = plan.map(row => ({ id: row.entry.id, label: row.entry.label, statement: row.entry.statement }));
+      }
+    } catch (error) {
+      logger?.warn?.('[cognition] 人设晋升失败', { error: error?.message });
+    }
+
+    // 与人设同名的倾向/沉底条目：清理掉（人设已经代表它，防双记账）。
+    try {
+      const evo = await readEvolved(store.root);
+      if (evo.entries.length > 0) {
+        const itemsNow = store.behavior.personality?.items ?? [];
+        const keptItems = itemsNow.filter(row => !row?.promotedTo && !matchEvolved(evo.entries, String(row?.label ?? '')));
+        if (keptItems.length !== itemsNow.length) {
+          await store.saveBehavior(behavior => { behavior.personality = { ...behavior.personality, items: keptItems }; });
+        }
+        const dormantNow = await readDormantTraits(store.root);
+        const keptDormant = dormantNow.filter(row => !matchEvolved(evo.entries, String(row?.label ?? '')));
+        if (keptDormant.length !== dormantNow.length) await writeDormantTraits(store.root, keptDormant);
+      }
+    } catch (error) {
+      logger?.warn?.('[cognition] 人设同名清理失败', { error: error?.message });
+    }
+
+    // 倾向的表述修订历史截断（2026-11-30）：每条只留最近 12 条，更早的归档。
+    historyArchived = 0;
+    try {
+      const trimmed = trimTraitHistory(store.behavior.personality?.items ?? [], { limit: 12 });
+      if (trimmed.dropped.length > 0) {
+        await store.saveBehavior(behavior => { behavior.personality = { ...behavior.personality, items: trimmed.items }; });
+        historyArchived = await appendTraitHistoryArchive(store.root, trimmed.dropped, { now });
+      }
+    } catch (error) {
+      logger?.warn?.('[cognition] 倾向历史截断失败', { error: error?.message });
+    }
+
+    // WAL 自愈 + 压缩 + 旧档清理（2026-11-29）
+    let healed = [];
+    let compacted = null;
+    let pruned = null;
+    try {
+      healed = await healStalePendingActions({ now, receipts });
+      compacted = await store.compactPendingActions({ now, keepDays: 7 });
+      pruned = await store.pruneEventLogs({ now, keepDays: 14 });
+    } catch (error) {
+      logger?.error?.('[cognition] WAL 维护失败', { error: error?.message });
+    }
     return {
       archived: result.archived.length,
       proposals,
-      deduped: dedupe
+      deduped: dedupe,
+      promoted
     };
   }
 
@@ -657,7 +1507,7 @@ export function createCognitionService({
   }
 
   function idle() {
-    if (!running && pending.length === 0) return Promise.resolve();
+    if (!running && !memorySwitch && pending.length === 0) return Promise.resolve();
     return new Promise(resolve => idleWaiters.push(resolve));
   }
 
@@ -680,7 +1530,19 @@ export function createCognitionService({
 
     const known = eventLog.get(event.id);
     if (recent.has(event.id) || known?.status === 'done') {
-      return { accepted: true, eventId: event.id, duplicate: true, queued: pending.length };
+      // 重复事件仍要过桥做一次内容比对：同 ID 异正文必须显式冲突，不能静默当重传。
+      let conflict = false;
+      if (memoryBridge) {
+        try {
+          const bridged = memoryBridge.record(event, { scope: event.channel });
+          conflict = bridged?.conflict === true;
+        } catch { /* 桥不可用不影响重复事件回执 */ }
+        if (conflict) {
+          logger?.warn?.('[cognition] 记忆桥冲突：重复事件正文不同', { eventId: event.id });
+          await store.appendActivity({ at: event.at, kind: 'memory-bridge-conflict', eventId: event.id }).catch(() => {});
+        }
+      }
+      return { accepted: true, eventId: event.id, duplicate: true, queued: pending.length, ...(conflict ? { conflict: true } : {}) };
     }
     if (known && (known.status === 'pending' || known.status === 'processing' || known.status === 'failed')) {
       if (!pending.some(item => item.id === event.id)) {
@@ -720,6 +1582,21 @@ export function createCognitionService({
     };
   }
 
+  // 称呼配置：只影响"提示词与记忆里的称呼"，不改变 DSH 宿主自身的显示名。
+  function ownerLabel() {
+    return normalizeOwnerLabel(store.self?.settings?.ownerLabel);
+  }
+
+  async function setOwnerLabel(label) {
+    await ensureReady();
+    const next = normalizeOwnerLabel(label);
+    await store.saveSelf(self => {
+      self.settings = { ...(self.settings ?? {}), ownerLabel: next };
+    });
+    await store.appendActivity({ at: clock(), kind: 'owner-label-changed', label: next });
+    return { ok: true, ownerLabel: next, default: DEFAULT_OWNER_LABEL };
+  }
+
   async function writeIdentity(input) {
     const checked = normalizeIdentity(input);
     if (!checked.ok) throw new Error(`identity.${checked.error}`);
@@ -741,16 +1618,7 @@ export function createCognitionService({
     if (persona.locked === true) {
       return { ok: false, locked: true, reason: 'persona-locked', persona: personaView(store, { now: clock() }) };
     }
-    const written = await writeIdentity(input);
-    // 写入后若初始人设已齐（姓名 + 性别），立刻落盘并锁定；不齐就继续留在可编辑状态。
-    const next = ensurePersona(store, { now: clock() });
-    return {
-      ok: true,
-      locked: next.locked === true,
-      reason: next.locked === true ? null : 'persona-incomplete',
-      identity: written,
-      persona: personaView(store, { now: clock() })
-    };
+    return writeIdentity(input);
   }
 
   async function status() {
@@ -758,13 +1626,26 @@ export function createCognitionService({
     const self = store.self;
     const memory = store.memory;
     const behavior = store.behavior;
+    // 真实日记篇数：扫 documents/diary（失败时退回旧索引，不让面板崩）。
+    let diaryCount = memory.diaryIndex.length;
+    try {
+      const diaries = await store.listDiaries();
+      if (Array.isArray(diaries)) diaryCount = diaries.length;
+    } catch { /* 保持旧值 */ }
     return {
       schema: 1,
       state: 'ready',
+      version: '0.5.0',
+      memoryBackend: { mode: memoryMode, migration: memoryMigration, canSwitch: Boolean(openMemoryBridge) },
+      ownerLabel: ownerLabel(),
       identity: self.identity ? { name: self.identity.name, gender: self.identity.gender } : null,
       counts: {
-        memories: memory.memories.length,
-        diary: memory.diaryIndex.length,
+        memories: memoryMode === 'b' && typeof memoryBridge?.countMemories === 'function'
+          ? memoryBridge.countMemories()
+          : memory.memories.length,
+        // 2026-11-30 修：memory.diaryIndex 是迁移前的旧索引（只剩 1 条），
+        // 面板概览因此一直显示"日记 1 篇"。真实篇数以 documents/diary/index.json 为准。
+        diary: diaryCount,
         archived: Number(memory.counters.archived) || 0,
         events: memory.counters.events
       },
@@ -780,25 +1661,20 @@ export function createCognitionService({
         revision: Number(store.behavior.personality?.revision) || 0,
         traits: activeTraits(store.behavior.personality, { limit: 5 })
       },
-      // 用户明确说过的偏好与约定：带支持度（被确认过几次）和置信度。
-      // 设置页用它渲染「偏好与倾向」折叠区；默认收起，点开才看。
-      preferences: (() => {
-        const rows = (Array.isArray(memory.memories) ? memory.memories : [])
-          .filter(row => row && !row.archivedAt && !row.supersededBy && row.layer === 'preference')
-          .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0)
-            || (Number(b.support) || 1) - (Number(a.support) || 1)
-            || (Number(b.occurredAt) || 0) - (Number(a.occurredAt) || 0));
+      // 约定与偏好：她自己维护的两份清单（面板只读展示，含引用与时间；注入只用 text）。
+      owner: (() => {
+        const lists = readOwnerLists(stateRoot);
+        const mapRow = (row, withCount) => ({
+          id: row.id,
+          text: String(row.text ?? ''),
+          evidence: String(row.evidence ?? ''),
+          at: Number(row.at) || null,
+          updatedAt: Number(row.updatedAt) || null,
+          ...(withCount ? { count: Number(row.count) || 1 } : {})
+        });
         return {
-          total: rows.length,
-          items: rows.map(row => ({
-            id: row.id,
-            title: String(row.title ?? ''),
-            content: String(row.content ?? ''),
-            support: Number(row.support) || 1,
-            confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : null,
-            importance: Number(row.importance) || 3,
-            confirmedAt: Number(row.lastConfirmedAt) || Number(row.occurredAt) || null
-          }))
+          rules: { label: OWNER_KIND_LABEL.rules, items: lists.rules.items.map(row => mapRow(row, false)) },
+          preferences: { label: OWNER_KIND_LABEL.preferences, items: lists.preferences.items.map(row => mapRow(row, true)) }
         };
       })(),
       // 她自己的倾向：当前生效的 traits + 说话习惯（只读预览）。
@@ -817,9 +1693,6 @@ export function createCognitionService({
       reflection: resolvedReflector
         ? { enabled: true, ...resolvedReflector.status() }
         : { enabled: false },
-      journal: resolvedJournal
-        ? { enabled: true, ...resolvedJournal.status() }
-        : { enabled: false },
       habits: { active: self.habits.length, dormant: self.habitsDormant.length },
       loop: cycle
         ? { enabled: true, pending: cycle.pendingCount(), model: Boolean(model) }
@@ -835,6 +1708,9 @@ export function createCognitionService({
         hardLimit: queueLimit
       },
       lastEventAt: memory.counters.lastEventAt,
+      proactive: aEngine
+        ? { enabled: true, state: aEngine.stateName, alarm: aEngine.state.pendingAlarm ?? null }
+        : { enabled: false },
       budget: budgetGate ? await budgetGate.peek() : null
     };
   }
@@ -843,6 +1719,9 @@ export function createCognitionService({
     await ensureReady();
     const size = Math.min(Math.max(Number(limit) || 20, 1), 200);
     const start = Math.max(Number(offset) || 0, 0);
+    if (memoryMode === 'b' && typeof memoryBridge?.listMemories === 'function') {
+      return memoryBridge.listMemories({ limit: size, offset: start, kind, layer });
+    }
     const timeOfRow = row => {
       const created = Date.parse(row?.createdAt || '');
       if (Number.isFinite(created)) return created;
@@ -862,20 +1741,14 @@ export function createCognitionService({
 
   async function diaryList() {
     await ensureReady();
-    const pendingDay = store.memory?.journal?.pending?.day ?? null;
     const rows = await store.listDiaries();
-    return pendingDay ? rows.filter(row => row?.day !== pendingDay) : rows;
+    return rows;
   }
 
   async function diaryRead(id) {
     await ensureReady();
     if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) {
       throw new Error('diaryRead: 非法日记 id');
-    }
-    const pendingDay = store.memory?.journal?.pending?.day ?? null;
-    if (pendingDay) {
-      const rows = await store.listDiaries();
-      if (rows.some(row => row?.id === id && row?.day === pendingDay)) return null;
     }
     const text = await store.readDiary(id);
     return text === null ? null : { id, text };
@@ -972,6 +1845,106 @@ export function createCognitionService({
     return store.memory.activity.slice(-size).map(row => ({ ...row }));
   }
 
+  // 翻记录：按日期或关键字从事件台账里取她说过的、用户说过的、她做过的。
+  // 纯逻辑在 memory/history-query.js（可单测）；这里只负责读台账、存状态。
+  async function historyQuery(options = {}) {
+    await ensureReady();
+    const records = memoryBridge ? memoryBridge.records() : await store.readExperience();
+    const state = await store.readQueryState();
+    const { result, state: nextState } = queryHistory(records, options, { now: clock(), state });
+    // 按引用读取不参与搜索进度，不写查询状态。
+    if (options?.ref === undefined) await store.writeQueryState(nextState);
+    return result;
+  }
+
+  // D3 工作记忆：focus 的读写都走现有 store；动作是否已发出仍以 pendingActions 与回执为准。
+  async function focusView() {
+    await ensureReady();
+    if (focusWriter === 'b') return memoryBridge?.focusProjection?.() ?? null;
+    return normalizeFocus(store.memory?.focus);
+  }
+  // B 工作记忆的只读投影（批次 1）；写入权仍在旧 focus。
+  // B 长期记忆召回（插件启动验收用；未接入对话循环）。
+  async function legacyRecall({ query = '', limit = 3 } = {}) {
+    await ensureReady();
+    return memoryBridge?.recall?.(query, { limit, now: clock() }) ?? [];
+  }
+
+  async function focusProjectionView() {
+    await ensureReady();
+    return memoryBridge?.focusProjection?.() ?? null;
+  }
+  async function pendingActions() {
+    await ensureReady();
+    return store.readPendingActions();
+  }
+  async function appendPendingAction(entry) {
+    await ensureReady();
+    return store.appendPendingAction(entry);
+  }
+  async function focusStart(input = {}) {
+    await ensureReady();
+    if (focusWriter === 'b') {
+      const r = memoryBridge?.startActivity?.({ activityId: input.activityId, goal: input.goal, checkpoint: input.checkpoint, videoId: input.videoId, at: clock() });
+      return { ok: r?.ok !== false, focus: memoryBridge?.focusProjection?.() ?? null };
+    }
+    let result = null;
+    await store.saveMemory(memory => { result = startFocus(memory, input, { now: clock() }); });
+    return result;
+  }
+  async function focusCheckpoint(input = {}) {
+    await ensureReady();
+    if (focusWriter === 'b') {
+      const current = memoryBridge?.focusProjection?.();
+      const r = current ? memoryBridge.updateActivity({ activityId: current.activityId, checkpoint: input.checkpoint, at: clock() }) : { ok: false, error: 'focus-missing' };
+      return { ok: r?.ok !== false, focus: memoryBridge?.focusProjection?.() ?? null };
+    }
+    let result = null;
+    await store.saveMemory(memory => { result = checkpointFocus(memory, input, { now: clock() }); });
+    return result;
+  }
+  async function focusSuspend() {
+    await ensureReady();
+    if (focusWriter === 'b') {
+      const current = memoryBridge?.focusProjection?.();
+      const r = current ? memoryBridge.suspendActivity({ activityId: current.activityId, at: clock() }) : { ok: false, error: 'focus-missing' };
+      return { ok: r?.ok !== false, focus: memoryBridge?.focusProjection?.() ?? null };
+    }
+    let result = null;
+    await store.saveMemory(memory => { result = suspendFocus(memory, { now: clock() }); });
+    return result;
+  }
+  async function focusResume() {
+    await ensureReady();
+    if (focusWriter === 'b') {
+      const current = memoryBridge?.focusProjection?.();
+      const r = current ? memoryBridge.resumeActivity({ activityId: current.activityId, at: clock() }) : { ok: false, error: 'focus-missing' };
+      return { ok: r?.ok !== false, focus: memoryBridge?.focusProjection?.() ?? null };
+    }
+    let result = null;
+    await store.saveMemory(memory => {
+      const checked = validateFocusRefs(memory.focus, memory.memories);
+      if (checked) {
+        memory.focus = { ...checked, status: 'active', resumedAt: clock(), updatedAt: clock() };
+        result = { ok: true, focus: memory.focus };
+      } else {
+        result = { ok: false, error: 'focus-missing' };
+      }
+    });
+    return result;
+  }
+  async function focusRelease({ reason = 'completed' } = {}) {
+    await ensureReady();
+    if (focusWriter === 'b') {
+      const current = memoryBridge?.focusProjection?.();
+      const r = current ? memoryBridge.releaseActivity({ activityId: current.activityId, at: clock() }) : { ok: false, error: 'focus-missing' };
+      return { ok: r?.ok !== false };
+    }
+    let result = null;
+    await store.saveMemory(memory => { result = releaseFocus(memory, { reason, now: clock() }); });
+    return result;
+  }
+
   // 只读诊断：取最近若干次循环的阶段摘要，可按 eventId 过滤。
   async function trace({ eventId = null, limit = 20 } = {}) {
     await ensureReady();
@@ -982,9 +1955,16 @@ export function createCognitionService({
   }
 
   // 备份/迁移：导出 ZIP；导入前先预览，目标非空时默认拒绝。
-  async function exportData({ includeActivity = false, includeTrace = false } = {}) {
+  async function exportData({ includeActivity = false, includeTrace = false, includeSiblings = true } = {}) {
     await ensureReady();
-    const { buffer, manifest } = await exportArchive({ root: stateRoot, includeActivity, includeTrace, clock });
+    const { buffer, manifest } = await exportArchive({
+      root: stateRoot,
+      includeActivity,
+      includeTrace,
+      // 默认把 bilibili / budget / bus 的数据一起打包，否则搬走会丢观察记录和预算账本
+      siblings: includeSiblings ? [...SIBLING_NAMES] : [],
+      clock
+    });
     const stamp = new Date(clock()).toISOString().slice(0, 10).replace(/-/g, '');
     return {
       filename: `cognition-backup-${stamp}.zip`,
@@ -1001,13 +1981,13 @@ export function createCognitionService({
     return previewImport({ root: stateRoot, buffer });
   }
 
-  async function importData({ base64, mode = 'empty-only' } = {}) {
+  async function importData({ base64, mode = 'empty-only', restoreSiblingsRaw = false } = {}) {
     if (disposed) throw new Error('认知内核已关闭');
     if (running || pending.length > 0) throw new Error('导入前需要内核空闲：请等待当前事件处理完成');
     await ensureReady();
     if (typeof base64 !== 'string' || !base64) throw new Error('importData: 缺少备份内容');
     const buffer = Buffer.from(base64, 'base64');
-    const result = await importArchive({ root: stateRoot, buffer, mode, clock });
+    const result = await importArchive({ root: stateRoot, buffer, mode, restoreSiblingsRaw, clock });
     await store.reload();
     recent = new Set(store.memory.recentEventIds);
     return result;
@@ -1042,18 +2022,6 @@ export function createCognitionService({
   async function traits() {
     await ensureReady();
     return activeTraits(store.behavior.personality, { limit: 24, minConfidence: 0 });
-  }
-
-  async function journalNow({ day = null, force = false } = {}) {
-    await ensureReady();
-    if (!resolvedJournal) return { ok: false, status: 'disabled' };
-    return resolvedJournal.processNow({ day, force });
-  }
-
-  async function archiveJournal() {
-    await ensureReady();
-    if (!resolvedJournal) return { ok: false, status: 'disabled' };
-    return resolvedJournal.archiveNow();
   }
 
   async function revertPersonalityTrait(id, toRevision = null) {
@@ -1105,9 +2073,13 @@ export function createCognitionService({
     await idle();
     disposed = true;
     if (alarmTimer) { clearInterval(alarmTimer); alarmTimer = null; }
+    if (aTimer) { clearTimeout(aTimer); aTimer = null; }
+    try { await aIdlePromise; } catch { /* ignore */ }
+    if (aTimer) { clearTimeout(aTimer); aTimer = null; }
     resolvedExtractor?.dispose?.();
     resolvedReflector?.dispose?.();
-    resolvedJournal?.dispose?.();
+    restoreExperienceWriter?.();
+    if (ownsMemoryBridge) memoryBridge?.close?.();
     await store.dispose();
   }
 
@@ -1115,6 +2087,7 @@ export function createCognitionService({
     schema: 1,
     onEvent,
     status,
+    switchToBMemory,
     persona: async () => {
       await ensureReady();
       const view = personaView(store, { now: clock() });
@@ -1139,6 +2112,8 @@ export function createCognitionService({
       await ensureReady();
       return readChronicle(store, id);
     },
+    ownerLabel,
+    setOwnerLabel,
     identity: async () => {
       await ensureReady();
       return store.self.identity ? { ...store.self.identity } : null;
@@ -1153,6 +2128,17 @@ export function createCognitionService({
     alarmToolSet,
     alarmToolList,
     alarmToolRemove,
+    ownerToolList,
+    ownerToolAdd,
+    ownerToolUpdate,
+    ownerToolRemove,
+    ownerLists,
+    // 工具使用统计：给 tools.list 做展示层合并（定义在 catalog，次数在这里）。
+    historyQuery,
+    toolUsage: async () => {
+      await ensureReady();
+      return store.readSkills();
+    },
     checkAlarms,
     activity,
     trace,
@@ -1164,8 +2150,21 @@ export function createCognitionService({
     importData,
     recordModelCall,
     reflectNow,
-    journalNow,
-    archiveJournal,
+    focusView,
+    focusProjectionView,
+    legacyRecall,
+    pendingActions,
+    appendPendingAction,
+    aIdle,
+    aBook,
+    aStatus,
+    closeMemoryBridge: () => memoryBridge?.close?.(),
+    focusStart,
+    focusCheckpoint,
+    focusSuspend,
+    focusResume,
+    focusRelease,
+    drainSelfWakes,
     traits,
     backfillTraits: backfillPersonalityTraits,
     revertTrait: revertPersonalityTrait,

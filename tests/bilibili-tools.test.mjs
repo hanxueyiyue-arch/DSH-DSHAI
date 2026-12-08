@@ -34,7 +34,7 @@ const subtitleBody = {
 function makeClient() {
   return {
     view: async () => ({
-      bvid: 'BV1xxxxxxxxx', aid: 1, cid: 111, durationSeconds: 1000, title: '测试视频标题', description: '这是一段简介',
+      bvid: 'BV1dsyqzoEju', aid: 1, cid: 111, durationSeconds: 1000, title: '测试视频标题', description: '这是一段简介',
       owner: { name: 'UP主', mid: 1 }, url: 'https://example/v', tname: '科普', stats: { view: 1 },
     }),
     comments: async () => [{ content: '评论一' }, { content: '评论二' }],
@@ -57,34 +57,34 @@ const operations = { execute: (_id, input, _caller, handler) => handler(input) }
 const { createBilibiliService } = await import(new URL(PKG + 'service.js', import.meta.url));
 const { readVideo } = await import(new URL(PKG + 'observation.js', import.meta.url));
 
-const service = createBilibiliService({ client: makeClient(), account, operations, fishName: '助手' });
+const service = createBilibiliService({ client: makeClient(), account, operations, fishName: '测试助手' });
 
 // ---------- ① 描述 ----------
-const descLine = toolsSrc.split('\n').find(l => l.includes("name: 'dshai_read_video'"));
-const desc = descLine ?? '';
-const descFull = toolsSrc.slice(toolsSrc.indexOf("name: 'dshai_read_video'"), toolsSrc.indexOf("name: 'dshai_draft_comment'"));
-check('① 描述提到"元信息"', /元信息/.test(descFull));
-check('① 描述点名 dshai_subtitles', /dshai_subtitles/.test(descFull));
-check('① 描述说明拿不到视频内容', /拿不到视频讲了什么|看不到视频内容|没有视频内容/.test(descFull), descFull.slice(0, 200));
-check('① 描述提到分段续读', /from\/to|按秒分段/.test(descFull));
+const audienceStart = toolsSrc.indexOf("name: 'bili_audience'");
+const audienceEnd = toolsSrc.indexOf("name: 'bili_comment'");
+const descFull = toolsSrc.slice(audienceStart, audienceEnd);
+check('① 描述提到元数据', /元数据/.test(descFull));
+check('① 描述包含评论与弹幕', /评论/.test(descFull) && /弹幕/.test(descFull));
+check('① 描述说明只读', /只读/.test(descFull));
+check('① 描述说明不返回弹幕全量', /不返回弹幕全量|弹幕统计与样本/.test(descFull));
 
 // ---------- ② readVideo 返回 next ----------
-const video = await readVideo({ bvid: 'BV1xxxxxxxxx', client: makeClient() });
-check('② readVideo 保留原有字段', video.bvid === 'BV1xxxxxxxxx' && Array.isArray(video.comments) && video.comments.length === 2);
+const video = await readVideo({ bvid: 'BV1dsyqzoEju', client: makeClient() });
+check('② readVideo 保留原有字段', video.bvid === 'BV1dsyqzoEju' && Array.isArray(video.comments) && video.comments.length === 2);
 check('② readVideo 带 next 字段', typeof video.next === 'string' && video.next.length > 0);
-check('② next 指向 dshai_subtitles', /dshai_subtitles/.test(String(video.next)));
+check('② next 指向 bili_watch', /bili_watch/.test(String(video.next)));
 check('② next 提示可续读', /from/.test(String(video.next)));
 check('② limitation 未被覆盖', /不是对画面或声音的真实理解/.test(String(video.limitation)));
 
 // ---------- ③ readSubtitles.nextFrom ----------
 // 3a 不截断：maxChars 12000 足够放下 200 句
-const full = await service.readSubtitles({ bvid: 'BV1xxxxxxxxx', maxChars: 12000 });
+const full = await service.readSubtitles({ bvid: 'BV1dsyqzoEju', maxChars: 12000 });
 check('③a 不截断时 truncated=false', full.truncated === false, `truncated=${full.truncated}`);
 check('③a 不截断时 nextFrom=null', full.nextFrom === null, `nextFrom=${JSON.stringify(full.nextFrom)}`);
 check('③a 返回了 items', Array.isArray(full.items) && full.items.length === SUB_COUNT);
 
 // 3b 截断：maxChars 取下限 500
-const cut = await service.readSubtitles({ bvid: 'BV1xxxxxxxxx', maxChars: 500 });
+const cut = await service.readSubtitles({ bvid: 'BV1dsyqzoEju', maxChars: 500 });
 const lastTo = cut.items[cut.items.length - 1]?.to;
 check('③b 截断时 truncated=true', cut.truncated === true, `truncated=${cut.truncated}`);
 check('③b 截断时 nextFrom 是数字', Number.isFinite(cut.nextFrom), `nextFrom=${JSON.stringify(cut.nextFrom)}`);
@@ -92,12 +92,12 @@ check('③b nextFrom 等于最后一条的 to', cut.nextFrom === lastTo, `nextFr
 check('③b 返回条数少于总数', cut.items.length < SUB_COUNT);
 
 // 3c 从中间续读：from=500 → 只拿 500 秒之后的，且 nextFrom 继续往前走
-const resume = await service.readSubtitles({ bvid: 'BV1xxxxxxxxx', from: 500, maxChars: 500 });
+const resume = await service.readSubtitles({ bvid: 'BV1dsyqzoEju', from: 500, maxChars: 500 });
 check('③c 续读起点生效（首条 from >= 500）', resume.items[0].from >= 500, `first from=${resume.items[0]?.from}`);
 check('③c 续读时 nextFrom > 上一次的起点', Number.isFinite(resume.nextFrom) && resume.nextFrom > 500, `nextFrom=${resume.nextFrom}`);
 
 // 3d 区间读到头（to 限死）：不应留下续读点
-const head = await service.readSubtitles({ bvid: 'BV1xxxxxxxxx', from: 0, to: 60, maxChars: 12000 });
+const head = await service.readSubtitles({ bvid: 'BV1dsyqzoEju', from: 0, to: 60, maxChars: 12000 });
 check('③d 区间读到头时 truncated=false', head.truncated === false, `truncated=${head.truncated}`);
 check('③d 区间读到头时 nextFrom=null', head.nextFrom === null, `nextFrom=${JSON.stringify(head.nextFrom)}`);
 
@@ -106,7 +106,7 @@ const noSub = createBilibiliService({
   client: { ...makeClient(), player: async () => ({ cid: 111, duration: 100, subtitles: [] }) },
   account, operations,
 });
-const empty = await noSub.readSubtitles({ bvid: 'BV1xxxxxxxxx' });
+const empty = await noSub.readSubtitles({ bvid: 'BV1dsyqzoEju' });
 check('③e 无字幕时 available=false', empty.available === false);
 check('③e 无字幕时 nextFrom=null', empty.nextFrom === null);
 check('③e 无字幕时给出原因', empty.reason === 'SUBTITLE_EMPTY', `reason=${empty.reason}`);
@@ -115,3 +115,18 @@ check('③e 无字幕时给出原因', empty.reason === 'SUBTITLE_EMPTY', `reaso
 try { rmSync(HOME, { recursive: true, force: true }); } catch { /* 临时目录清理失败不影响结论 */ }
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) process.exit(1);
+
+// 工具参数必须真正转发给 service（0.3.27 修复回归）
+{
+  let got = null;
+  const { bilibiliTools } = await import(PKG + 'tools.js');
+  const tools = bilibiliTools({
+    watchVideo: async args => { got = args; return { ok: true }; },
+    readVideo: async () => ({}), mediaStatus: async () => ({}), subtitles: async () => ({}),
+    audience: async () => ({}), discover: async () => ({}), swim: async () => ({}),
+    readOperations: async () => ({}), stats: async () => ({}),
+  });
+  const watch = tools.find(t => t.name === 'bili_watch');
+  await watch.execute({ bvid: 'BV1tk4y1V7BW', quality: '720', binge: true, maxWindows: 2, diarize: true, textSource: 'subtitle', frames: false, mode: 'off' }, {});
+  check('工具参数转发', got && got.quality === '720' && got.binge === true && got.maxWindows === 2 && got.diarize === true && got.textSource === 'subtitle', JSON.stringify(got));
+}

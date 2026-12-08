@@ -4,7 +4,7 @@
 import { normalizeIdentity } from '../api/validate.js';
 import { MEMORY_CAPACITY_DEFAULT } from '../state/schema.js';
 
-const TOP_LEVEL = new Set(['stateRoot', 'home', 'timeZone', 'identity', 'memory', 'behavior', 'recall', 'personality', 'journal', 'cognition', 'ui']);
+const TOP_LEVEL = new Set(['stateRoot', 'home', 'timeZone', 'identity', 'memory', 'behavior', 'recall', 'personality', 'journal', 'cognition', 'runBudget', 'ui', 'bMemory', 'aProactive']);
 
 function fail(reason) {
   throw new Error(`dsh-dshai-cognition 配置错误：${reason}`);
@@ -24,6 +24,26 @@ export function normalizeConfig(raw = {}) {
   }
   if (raw.timeZone !== undefined && typeof raw.timeZone !== 'string') fail('timeZone 必须是字符串');
   if (raw.ui !== undefined && typeof raw.ui !== 'boolean') fail('ui 必须是布尔值');
+
+  const aProactive = raw.aProactive === undefined ? null : raw.aProactive;
+  if (aProactive !== null) {
+    if (!aProactive || typeof aProactive !== 'object' || Array.isArray(aProactive)) fail('aProactive 必须是对象');
+    if (aProactive.enabled !== undefined && typeof aProactive.enabled !== 'boolean') fail('aProactive.enabled 必须是布尔值');
+  }
+
+  const bMemory = raw.bMemory === undefined ? null : raw.bMemory;
+  if (bMemory !== null) {
+    if (!bMemory || typeof bMemory !== 'object' || Array.isArray(bMemory)) fail('bMemory 必须是对象');
+    if (typeof bMemory.enabled !== 'boolean') fail('bMemory.enabled 必须是布尔值');
+    if (bMemory.file !== undefined && (typeof bMemory.file !== 'string' || bMemory.file.trim() === '')) {
+      fail('bMemory.file 必须是非空字符串');
+    }
+    if (bMemory.workingFile !== undefined && typeof bMemory.workingFile !== 'string') fail('bMemory.workingFile 必须是字符串');
+    if (bMemory.focusWriter !== undefined && bMemory.focusWriter !== 'legacy' && bMemory.focusWriter !== 'b') {
+      fail("bMemory.focusWriter 只能是 legacy 或 b");
+    }
+    if (bMemory.sole !== undefined && typeof bMemory.sole !== 'boolean') fail('bMemory.sole 必须是布尔值');
+  }
 
   let identity = null;
   if (raw.identity !== undefined && raw.identity !== null) {
@@ -48,6 +68,8 @@ export function normalizeConfig(raw = {}) {
   if (recallMode !== 'legacy' && recallMode !== 'p4') fail('recall.mode 只能是 legacy 或 p4');
   const recallAssociation = recall.association === undefined ? false : recall.association;
   if (typeof recallAssociation !== 'boolean') fail('recall.association 必须是布尔值');
+  const recallRouter = recall.router === undefined ? false : recall.router;
+  if (typeof recallRouter !== 'boolean') fail('recall.router 必须是布尔值');
 
   const personality = raw.personality === undefined ? {} : raw.personality;
   if (!personality || typeof personality !== 'object' || Array.isArray(personality)) fail('personality 必须是对象');
@@ -97,6 +119,37 @@ export function normalizeConfig(raw = {}) {
     fail('cognition.model.model 必须是 1–80 字符的字符串');
   }
 
+  // 试跑运行级额度（2026-12-01）：默认关闭；开启后每次付费调用前比较
+  // "已结算 + 未结算预留 + 本次申请上界"，跨午夜/重启继续累计。
+  const rawRunBudget = raw.runBudget === undefined ? null : raw.runBudget;
+  let runBudget = null;
+  if (rawRunBudget !== null) {
+    if (!rawRunBudget || typeof rawRunBudget !== 'object' || Array.isArray(rawRunBudget)) {
+      fail('runBudget 必须是对象');
+    }
+    if (rawRunBudget.enabled === true) {
+      const tokens = Number(rawRunBudget.tokens);
+      if (!Number.isInteger(tokens) || tokens <= 0) fail('runBudget.tokens 必须是正整数');
+      if (typeof rawRunBudget.file !== 'string' || rawRunBudget.file.trim() === '') {
+        fail('runBudget.file 必须是非空字符串');
+      }
+      if (rawRunBudget.required !== undefined && typeof rawRunBudget.required !== 'boolean') {
+        fail('runBudget.required 必须是布尔值');
+      }
+      const costMicros = rawRunBudget.costMicros === undefined ? null : Number(rawRunBudget.costMicros);
+      if (costMicros !== null && (!Number.isInteger(costMicros) || costMicros < 0)) {
+        fail('runBudget.costMicros 必须是非负整数');
+      }
+      runBudget = {
+        enabled: true,
+        tokens,
+        costMicros,
+        file: rawRunBudget.file.trim(),
+        required: rawRunBudget.required === true
+      };
+    }
+  }
+
   return {
     stateRoot: raw.stateRoot?.trim() || null,
     home: raw.home?.trim() || null,
@@ -106,9 +159,12 @@ export function normalizeConfig(raw = {}) {
     identity,
     memory: { capacity },
     behavior: { ...behavior },
-    recall: { mode: recallMode, association: recallAssociation },
+    recall: { mode: recallMode, association: recallAssociation, router: recallRouter },
     personality: { enabled: personalityEnabled },
     journal: { enabled: journalEnabled, debounceMs: journalDebounceMs, autoConsolidate: journalAutoConsolidate },
+    runBudget,
+    bMemory,
+    aProactive,
     cognition: {
       ...cognition,
       model: {

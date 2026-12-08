@@ -8,7 +8,41 @@ import { blankDrives, normalizeDrives } from '../self/drives.js';
 import { blankReflection, normalizeReflection } from '../self/reflection.js';
 import { blankPersonality, normalizePersonality } from '../self/traits.js';
 import { blankAffect, normalizeAffect } from '../self/mood.js';
-import { blankJournal, normalizeJournal } from '../memory/diary.js';
+import { normalizeFocus } from './focus.js';
+// 旧的 memory.journal 字段仍保留（历史数据里有），这里只做最小归一，不再有自动日记管线。
+// 称呼配置（2026-11-29）：模型提示词与记忆文案里对用户的称呼，统一从这里取。
+// 默认「用户」（发布版中性），本机可配成具体称呼；不再依赖安装后改文件。
+export const DEFAULT_OWNER_LABEL = '用户';
+export function normalizeOwnerLabel(value) {
+  const text = String(value ?? '').trim().slice(0, 12);
+  return text || DEFAULT_OWNER_LABEL;
+}
+function blankJournal() {
+  return {
+    lastDay: null,
+    lastEvidenceHash: null,
+    lastProcessedAt: null,
+    lastAttempt: null,
+    attempts: 0,
+    archives: 0,
+    pending: null
+  };
+}
+
+function normalizeJournal(value) {
+  const base = blankJournal();
+  if (!value || typeof value !== 'object') return base;
+  return {
+    ...base,
+    lastDay: typeof value.lastDay === 'string' ? value.lastDay : null,
+    lastEvidenceHash: typeof value.lastEvidenceHash === 'string' ? value.lastEvidenceHash : null,
+    lastProcessedAt: Number.isFinite(Number(value.lastProcessedAt)) ? Number(value.lastProcessedAt) : null,
+    lastAttempt: value.lastAttempt && typeof value.lastAttempt === 'object' ? value.lastAttempt : null,
+    attempts: Number.isFinite(Number(value.attempts)) ? Number(value.attempts) : 0,
+    archives: Number.isFinite(Number(value.archives)) ? Number(value.archives) : 0,
+    pending: value.pending && typeof value.pending === 'object' ? value.pending : null
+  };
+}
 
 export const STATE_SCHEMA = 1;
 
@@ -30,6 +64,9 @@ export const MEMORY_CAPACITY_DEFAULT = 5000;
 export const MEMORY_CAPACITY_WARN_RATIO = 0.85;
 export const RECENT_EVENT_IDS_MAX = 200;
 export const ACTIVITY_TAIL_MAX = 200;
+// 出站台账：发送不再写长期记忆（P1），但"最近发过什么"仍是延迟反馈的唯一锚点。
+// 只留运行态字段（actionId/correlationId/at/topics/cited/ok），不留正文。
+export const SENT_LEDGER_MAX = 200;
 
 const nowIso = () => new Date().toISOString();
 
@@ -66,6 +103,12 @@ export function blankMemory() {
     activity: [],
     recentEventIds: [],
     recentActions: [],
+    // D3 工作记忆：memory.json 外层 focus；旧文件缺该字段时按"无焦点"处理。
+    focus: null,
+    sentLedger: [],
+    // 反思触发去重与补排（2026-12-01）
+    reflectionQueuedBatches: [],
+    pendingSelfWakes: [],
     pendingActions: [],
     processedActionIds: [],
     feedbackEvidence: [],
@@ -166,6 +209,17 @@ export function normalizeMemory(value) {
     recentActions: (Array.isArray(data.recentActions) ? data.recentActions : [])
       .filter(item => item && typeof item.signature === 'string' && Number.isFinite(Number(item.at)))
       .slice(-64),
+    // 出站台账：只保留能支撑"延迟反馈"的最小字段；正文在 experience/ 里，不在这里。
+    sentLedger: (Array.isArray(data.sentLedger) ? data.sentLedger : [])
+      .filter(item => item && typeof item.actionId === 'string' && Number.isFinite(Number(item.at)))
+      .slice(-SENT_LEDGER_MAX),
+    reflectionQueuedBatches: (Array.isArray(data.reflectionQueuedBatches) ? data.reflectionQueuedBatches : [])
+      .filter(item => typeof item === 'string' && item.startsWith('reflection:'))
+      .slice(-64),
+    focus: normalizeFocus(data.focus),
+    pendingSelfWakes: (Array.isArray(data.pendingSelfWakes) ? data.pendingSelfWakes : [])
+      .filter(item => item && typeof item.eventId === 'string' && typeof item.reason === 'string')
+      .slice(-8),
     episodes: (Array.isArray(data.episodes) ? data.episodes : [])
       .filter(item => item && typeof item.id === 'string' && Number.isFinite(Number(item.at)))
       .slice(-200),

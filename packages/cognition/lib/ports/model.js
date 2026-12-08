@@ -15,7 +15,7 @@ export const MODEL_ACTIONS = Object.freeze(['speak', 'invoke', 'talkAndDo', 'ini
 // v1 只开放只读能力；工具名固定，模型不能传 URL，只能传参数。
 export const MODEL_CAPABILITIES = Object.freeze([
   Object.freeze({
-    tool: 'bilibili.browse',
+    tool: 'bili.browse',
     readOnly: true,
     cost: 'free',
     description: '只读浏览 B 站公开视频（标题、简介、标签、UP 主）；不发送、不读私信、不下载。',
@@ -151,7 +151,7 @@ export function normalizeModelOutput(
     if (Number.isFinite(max)) args.max = Math.min(5, Math.max(1, Math.round(max)));
     const minutes = Number(args.minutes);
     if (Number.isFinite(minutes)) args.minutes = Math.round(minutes);
-    if (tool === 'bilibili.browse' && args.max === undefined) args.max = 3;
+    if (tool === 'bili.browse' && args.max === undefined) args.max = 3;
   } else if (typeof raw.tool === 'string' && raw.tool.trim() !== '') {
     return fail('model-tool-not-allowed');
   }

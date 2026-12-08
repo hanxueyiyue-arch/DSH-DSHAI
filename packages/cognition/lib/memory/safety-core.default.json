@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "DSHAI 内置核心安全规则候选。首次安装只创建候选，必须由用户在认证面板审核后启用；本文件不是密码学防篡改存储。",
+  "description": "DSHAI / DSHAI 内置核心安全规则候选。首次安装只创建候选，必须由用户在认证面板审核后启用；本文件不是密码学防篡改存储。",
   "rules": [
     {
       "id": "core-no-self-modify",

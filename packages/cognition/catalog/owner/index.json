@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "domain": "owner",
+  "count": 4,
+  "tools": [
+    {
+      "tool": "owner.add",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "新增一条约定或偏好。约定=用户明确要求、能检验你有没有做到的规则；偏好=用户的喜好与感受。必须带 evidence（用户原话或你观察到的依据）。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "text": "一句话写清楚（≤300 字）",
+        "evidence": "用户的原话引用，或你观察到这条偏好的依据"
+      }
+    },
+    {
+      "tool": "owner.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "看你现在记着的约定与偏好：和用户的约定、用户的偏好各有哪些（含 id、内容、加入时间、引用/依据、次数）。整理前先看这一份。",
+      "args": {
+        "kind": "可选：rules / preferences；不给就两个都列"
+      }
+    },
+    {
+      "tool": "owner.remove",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "删掉一条不再适用的约定或偏好。要写清 reason：为什么删（过时/记错/用户要求删）。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "id": "owner.list 返回的 id",
+        "reason": "为什么删（≤200 字）"
+      }
+    },
+    {
+      "tool": "owner.update",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "修改已有的一条约定或偏好（不改已有条目请用 owner.add）。要写清 note：为什么改。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "id": "owner.list 返回的 id",
+        "text": "可选：新的表述（不给就只改 evidence/note）",
+        "evidence": "可选：新的原话/依据",
+        "note": "为什么改（≤200 字）"
+      }
+    }
+  ]
+}

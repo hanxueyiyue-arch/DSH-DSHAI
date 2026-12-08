@@ -92,6 +92,9 @@ export function collectOpenLoops(memory, { now = Date.now(), limit = 5 } = {}) {
         id: `loop-${row.id}`,
         memoryId: row.id,
         title: row.title,
+        // 她排这件事时写的那段话（自然语言），注入时优先用它；title 只作兜底。
+        content: String(row.content ?? ''),
+        selfPlan: row?.source?.selfPlan === true,
         dueAt: row.followUpAt,
         state: row.followUpAt <= now ? 'due' : 'scheduled'
       });

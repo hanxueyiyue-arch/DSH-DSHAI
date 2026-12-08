@@ -11,14 +11,12 @@
 ## 现状
 
 - 纯逻辑模块 `lib/bus.js`，可用 `createCognitionBus` 直接实例化；
-- `lib/tools/bilibili.js` 提供只读的 `bilibili.browse` 工具（**只经 bilibili 插件**；未加载/未授权时拒绝，不做匿名兜底）；
+- `lib/tools/bilibili.js` 提供只读的 `bili.browse` 工具（**只经 bilibili 插件**；未加载/未授权时拒绝，不做匿名兜底）；
 - `lib/index.js` 的 `apply(ctx, config)` 已可装配到宿主：提供 `cognition-intents`
   （内核的 `onIntent` 会找它）与 `cognition-bus`（给驱动/宿主配置传输与工具）；
 - 延迟绑定：`apply` 时 `cognition` 还没加载也没关系，第一次提交意图时再 `ctx.get('cognition')`；
 - 没有 QQ/身份登记/预算/审批；这些后续加；
-- 测试：本包没有独立测试目录；回归用例在仓库根 `tests/`，逐个文件跑：
-  `Get-ChildItem tests -Filter *.test.mjs | ForEach-Object { node $_ }`
-  （Windows 下 `node --test` 可能因 spawn 权限报 EPERM，所以不用它）。
+- 测试：`node --test --test-isolation=none tests/`。
 
 ## 宿主装配
 
@@ -30,9 +28,9 @@
       config:
         prefix: bus
         tools:
-          bilibili: true     # 注册只读 bilibili.browse
+          bilibili: true     # 注册只读 bili.browse
           timeoutMs: 10000
-        # allowTools: ['bilibili.browse']  # 可选白名单；不在名单里的工具会被拒绝
+        # allowTools: ['bili.browse']  # 可选白名单；不在名单里的工具会被拒绝
 ```
 
 ```js
@@ -44,7 +42,7 @@ facade.registerTool('demo.echo', { readOnly: true, invoke: async args => ({ ok: 
 facade.submit({ type: 'send', text: '你好', correlationId: 'c-1' });
 ```
 
-`apply` 只按 tick 时段表起定时器；`bilibili.browse` 只经 bilibili 插件读取，不匿名请求。
+`apply` 只按 tick 时段表起定时器；`bili.browse` 只经 bilibili 插件读取，不匿名请求。
 
 ## tick 时段表
 
@@ -74,7 +72,7 @@ facade.submit({ type: 'send', text: '你好', correlationId: 'c-1' });
 import { createCognitionBus } from 'dsh-dshai-bus/bus';
 
 const bus = createCognitionBus({ clock: () => Date.now() });
-bus.registerTool('bilibili.browse', {
+bus.registerTool('bili.browse', {
   description: '只读公开视频',
   readOnly: true,
   cost: 'free',

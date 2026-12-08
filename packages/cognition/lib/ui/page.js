@@ -184,11 +184,11 @@ export function renderCognitionUi({ csrfToken = '', presets = [] } = {}) {
         <div class="card">
           <h2>她对自己的认识</h2>
           <div class="hint">这里是自我的唯一可编辑来源。聊天时会读它；改动会生成新的修订号。</div>
-          <label class="field"><b>名字</b><input id="id-name" type="text" maxlength="40" placeholder="助手" /></label>
+          <label class="field"><b>名字</b><input id="id-name" type="text" maxlength="40" placeholder="她的名字" /></label>
           <label class="field"><b>性别</b>
             <select id="id-gender"><option value="">未设置</option><option value="女">女</option><option value="男">男</option><option value="其他">其他</option></select>
           </label>
-          <label class="field"><b>自我描述（会进入她的语气与自我认知）</b><textarea id="id-profile" maxlength="500" placeholder="你是「助手」，住在 DeepSeek Harness 里，语气温和、略带好奇。"></textarea></label>
+          <label class="field"><b>自我描述（会进入她的语气与自我认知）</b><textarea id="id-profile" maxlength="500" placeholder="你是「她的名字」，住在 DeepSeek Harness 里，语气温和、略带好奇。"></textarea></label>
           <div class="row"><button class="btn teal" id="id-save">保存身份</button><span class="badge" id="id-rev">–</span></div>
         </div>
         <div class="card">

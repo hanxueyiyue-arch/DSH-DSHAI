@@ -7,21 +7,34 @@ DSHAI 的 Bilibili 独立插件。0.3.0 起，扫码登录即表示用户同意�
 发布包已经把运行时依赖（`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery` 等 0.2.2-rc.2 系列）打进了 `node_modules`，并列入 `bundledDependencies`。**请从 GitHub Releases 下载 `.tgz` 安装**，不要把 git 仓库目录直接 `add`（git 安装不会带 node_modules）：
 
 ```powershell
-dsh plugin --profile <name> add file:D:\path\to\dsh-dshai-bilibili-0.3.16.tgz
+dsh plugin --profile <name> add file:D:\path\to\dsh-dshai-bilibili-0.3.17.tgz
 ```
 
 自己构建发布包：在 `package` 目录运行 `npm pack`，产物就是带依赖的 tgz。
 
 默认配置不绑定用户、不主动发私信（`socialTransport: none`、`socialAutoGrant: false`）；需要时在自己的 profile 里覆盖 `ownerMid` / `socialTransport`。
 
-## 工具
+## 看视频的本地模型（可选，不随包附带）
+
+`bili_watch` 的本地转写、说话人分离、画面描述依赖本机模型，tgz 不包含这些模型；未安装时插件仍可读字幕/元数据，并返回 `ASR_MODEL_MISSING`、`VISION_NOT_CONFIGURED` 等明确原因，不会把没看过的说成看过。
+
+模型与可执行文件由 profile 配置，不绑定单一模型文件：
+
+- `ffmpegPath` / `ffprobePath`：ffmpeg 可执行文件；
+- `asrModelDir`：sherpa-onnx 模型目录（默认 SenseVoice；也可配 Whisper 精读）；
+- `visionMode`：`off` / `local` / `openai`，本地用 llama.cpp GGUF，或接任意 OpenAI 兼容视觉接口；
+- 说话人、情绪、环境声等模型目录同样在配置里指定，缺哪个就只降级对应能力。
+
+## 工具（5 个）
 
 | 工具 | 作用 |
 |---|---|
-| `dshai_swim` | 手动查看热门列表（最多 5 条公开元数据）并保存一次观察 |
-| `dshai_read_video` | 读取指定 BV 的公开标题/简介/UP 主/统计与最多 5 条评论 |
-| `dshai_draft_comment` | 起草评论或动态，仅存本地 |
-| `dshai_list_drafts` | 查看最近 10 条本地草稿 |
+| `bili_discover` | 热门（mode=hot）或关键词搜索（mode=search），最多 5 条元数据 |
+| `bili_audience` | 视频元数据 + 最多 5 条评论 + 弹幕统计与样本 |
+| `bili_comment` | 评论/动态草稿（仅本地，发布暂未开放；不接入 bus/cognition） |
+| `bili_watch` | 看/听视频（字幕、转写、画面、音频证据、说话人、多 P）；`textOnly` 只读字幕全文 |
+| `bili_media_status` | 音视频能力自检（排障用） |
+
 
 手动工具与定时自主观察（`observePopular(method="scheduled")`）走同一许可检查：未登录时拒绝内容请求；登录后自动获得 `content:popular` 只读浏览权限。用户私信读取/发送使用 `dm:owner` grant（`read`/`send`）：登录成功且绑定一致时自动签发（`socialAutoGrant`，默认关，需要时在 profile 打开），也可由已认证用户手动 `socialGrant` 签发；未授权时 `SOCIAL_GRANT_MISSING` 之类错误按“明确拒绝”处理，不记成发送成功。
 
@@ -36,12 +49,7 @@ dsh plugin --profile <name> add file:D:\path\to\dsh-dshai-bilibili-0.3.16.tgz
 ## 账号与许可模型
 
 - **登录即授权（会话级）**：用户扫码成功、账号校验通过后，自动获得本次运行的 `content:popular` 只读浏览权限；登录会话是**已批准能力集合**的统一授权入口（指南 §0.8），不再为每项能力逐次申请批准。是否执行、何时执行由 Autonomy 自主决定。
-- **私信自动授权的三层默认值**（**默认全关**，逐层都要显式打开）：
-  1. `socialTransport` 默认 `none` —— 私信读取/发送都关（`real-read` 只读、`real-send` 读+发）；
-  2. `socialAutoGrant` 默认 `false` —— 即使配了 `ownerMid`、即使 `socialTransport` 已开，扫码成功也**不会**自动签发 `dm:owner` 的 `read`/`send`；
-  3. `ownerMid` 默认为空 —— 不绑定用户，需要时手动 `socialBind`。
-  三层都满足、且 `socialAutoGrant: true` 时，扫码成功才会自动完成"绑定用户 → 初始化内容策略 → 签发 `dm:owner` `read`/`send` 会话授权"，
-  不需要先手动 `socialBind`/`initializePolicy`（0.3.15 起）。手动 `socialGrant` 仍要求已认证用户。
+- **首次登录即可用（0.3.15）**：配置 `ownerMid` 后，扫码成功会自动完成“绑定用户 → 初始化内容策略 → 签发 `dm:owner` `read`/`send` 会话授权”，不需要先手动 `socialBind`/`initializePolicy`。未配置 `ownerMid` 时保持旧行为（必须手动 `socialBind`）。`socialAutoGrant=false` 可回到“必须手动 `socialGrant`”的旧行为；手动 `socialGrant` 仍要求已认证用户。
 - **永久不开放**（用户明确禁止，登录与版本升级都不会改变）：非用户私信互动、白名单外链接、下载、绕过平台风控或 owner-only。
 - **尚未实现/未批准**（不是永久禁止）：点赞、投币、收藏、转发、发帖、评论发送、弹幕抓取；未来须经用户批准并完成开发验收后才可能纳入能力表，当前一律不可用。
 - **登出即全撤**：`logout()` 先中止在途请求，再撤销全部授权、清除内存凭证与账号身份；之后任何 B 站内容请求都被拒绝。

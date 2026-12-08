@@ -1,6 +1,6 @@
 {
   "name": "dsh-dshai-cognition",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": false,
   "description": "DSHAI 认知内核：单状态根、事件入口、只读 API、最小循环、模型决策、记忆连续性、人格演化与日记",
   "type": "module",
@@ -16,6 +16,8 @@
   },
   "files": [
     "lib",
+    "catalog",
+    "scripts",
     "client.js",
     "README.md",
     "cordis.patch.yml"
@@ -33,7 +35,11 @@
     }
   },
   "scripts": {
-    "test": "node --test --test-isolation=none tests/"
+    "test": "node --test --test-isolation=none tests/",
+    "catalog": "node scripts/build-catalog.mjs",
+    "catalog:check": "node scripts/build-catalog.mjs --check",
+    "migrate": "node scripts/migrate-daily.mjs",
+    "backfill": "node scripts/backfill-speech.mjs"
   },
   "license": "MIT"
 }

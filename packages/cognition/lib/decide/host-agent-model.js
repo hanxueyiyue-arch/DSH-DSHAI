@@ -32,6 +32,7 @@ export function createHostAgentModel({
   cooldownMs = 60_000,
   onCall = null,
   budgetGate = null,
+  ownerLabelOf = null,
   now = () => Date.now(),
   logger = console
 } = {}) {
@@ -192,6 +193,7 @@ export function createHostAgentModel({
 
   return createHostModel({
     invoke,
+    ownerLabelOf,
     // 空串表示“不挂载任何预设”；不要回落到 dsh-dshai-chat，
     // 否则隔离/生产里没有该预设时会直接报 Unknown agent preset。
     agentPreset,

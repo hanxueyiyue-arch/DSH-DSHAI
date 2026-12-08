@@ -3,9 +3,11 @@
 
 import { createHash } from 'node:crypto';
 import { applyReflectionTendency } from './traits.js';
+import { readEvolved, writeEvolved, matchEvolved, affirmEvolved } from './persona-evolve.js';
 import { mergeSpeakHabits } from './speak-habits.js';
 import { appendDormantTraits } from '../state/dormant-traits.js';
 import { collapseLabelPrefix } from '../memory/text-util.js';
+import { applyLayering } from '../memory/layering.js';
 
 export const REFLECTION_DEFAULTS = Object.freeze({
   minImportance: 4,
@@ -111,10 +113,12 @@ export function auditInsightContent(insight, experience = []) {
   const actionEvidence = experience.some(record => {
     const event = record?.event;
     if (!event || !cited.has(event.id)) return false;
+    // 她自己的出站（说过的话、决定沉默）不能单独当证据：
+    // 否则她会从自己说过的话里提炼“事实”，形成自我强化闭环。
+    if (event.direction === 'out') return false;
     return event.type === 'tool-result'
       || event.type === 'tool-call'
-      || event.actor?.kind === 'self'
-      || event.payload?.source === 'self';
+      || event.direction === 'in';
   });
   if (!selfAction) return { selfActionClaims: false, actionEvidence, support: 'grounded' };
   return {
@@ -163,10 +167,12 @@ export function createReflector({
   onCommitted = null,
   maxBatch = REFLECTION_DEFAULTS.maxBatch,
   maxInsights = REFLECTION_DEFAULTS.maxInsights,
+  canRun = () => true,
   logger = console
 } = {}) {
   if (!store) throw new Error('createReflector: 缺少 store');
   let running = false;
+  let active = null;
   let timer = null;
   let disposed = false;
 
@@ -259,6 +265,10 @@ export function createReflector({
   }
 
   async function applyTendencies(tendencies, { now = clock(), phase = 'normal', allowedEvidence = null } = {}) {
+    // 已经晋升为人设的标签：只更新印证次数，不再生成新倾向（防双记账）。
+    let evolved = null;
+    try { evolved = await readEvolved(store.root); } catch { evolved = null; }
+    let affirmed = false;
     const list = Array.isArray(tendencies) ? tendencies.slice(0, 2) : [];
     if (list.length === 0) return [];
     const applied = [];
@@ -276,6 +286,12 @@ export function createReflector({
             : [];
           if (evidence.length === 0) {
             skipped.push({ label: label || null, polarity, reason: 'no-evidence' });
+            continue;
+          }
+          if (evolved && matchEvolved(evolved.entries, label)) {
+            affirmEvolved(evolved, label, { now });
+            affirmed = true;
+            skipped.push({ label: label || null, polarity, reason: 'promoted-persona' });
             continue;
           }
           const result = applyReflectionTendency(personality, { ...candidate, evidence }, { now, polarity });
@@ -426,15 +442,26 @@ export function createReflector({
 
   async function processNow() {
     if (disposed) return { status: 'disposed', calls: 0 };
+    if (!canRun()) return { status: 'disabled', calls: 0 };
     if (running) return { status: 'busy', calls: 0 };
     if (typeof reflectTurn !== 'function') return { status: 'disabled', calls: 0 };
     running = true;
+    const settled = Promise.withResolvers();
+    active = settled.promise;
     try {
       const resumed = await resumeBatch(state().batch);
       if (resumed) return resumed;
       const reflection = state();
+      // 2026-11-29：倾向证据不再只取对话轮。她做事（observation）和选择不说话（decision）
+      // 同样是"我倾向于怎么做"的证据；只取对话会让倾向全是交流风格，看不到做事风格。
       const eligible = (store.memory.episodes ?? [])
-        .filter(episode => episode?.kind === 'turn' && episode.userText && !reflection.processed.includes(episode.id))
+        .filter(episode => {
+          if (!episode || reflection.processed.includes(episode.id)) return false;
+          if (episode.kind === 'turn') return Boolean(episode.userText);
+          if (episode.kind === 'decision') return Boolean(episode.content || episode.title);
+          if (episode.kind === 'observation') return Boolean(episode.title || episode.content);
+          return false;
+        })
         .sort((a, b) => Number(a.at) - Number(b.at));
       if (eligible.length === 0) return { status: 'idle', calls: 0 };
       const batch = eligible.slice(0, maxBatch);
@@ -470,14 +497,14 @@ export function createReflector({
           at: now,
           batch: batch.map(episode => episode.id),
           status: 'generating',
-          episodes: batch.map(episode => ({ id: episode.id, at: episode.at, userText: episode.userText, selfText: episode.selfText ?? '' }))
+          episodes: batch.map(episode => ({ id: episode.id, at: episode.at, kind: episode.kind, text: episodeText(episode) }))
         };
       });
 
       let raw = null;
       try {
         raw = await reflectTurn({
-          episodes: batch.map(episode => ({ id: episode.id, at: episode.at, userText: episode.userText, selfText: episode.selfText ?? '' })),
+          episodes: batch.map(episode => ({ id: episode.id, at: episode.at, kind: episode.kind, text: episodeText(episode) })),
           existing: (store.memory.memories ?? [])
             .filter(row => row.kind === 'insight')
             .slice(-5)
@@ -544,7 +571,7 @@ export function createReflector({
           row => !(row?.kind === 'insight' && row?.source?.batchId === batchId && row?.status === 'staged')
         );
         accepted.forEach((insight, index) => {
-          memory.memories.push({
+          memory.memories.push(applyLayering({
             id: expected[index].id,
             kind: 'insight',
             status: 'staged',
@@ -569,7 +596,7 @@ export function createReflector({
             occurredAt: now,
             recallCount: 0,
             lastRecalledAt: null
-          });
+          }));
         });
         const stateNow = memory.reflection ?? (memory.reflection = blankReflection());
         stateNow.batch = {
@@ -638,11 +665,29 @@ export function createReflector({
       return { status: 'failed', reason: 'internal', calls: 1 };
     } finally {
       running = false;
+      active = null;
+      settled.resolve();
     }
   }
 
+  // 把三类经历都渲染成一句人话，交给模型判断"我倾向于怎么做"。
+  function episodeText(episode) {
+    if (!episode) return '';
+    if (episode.kind === 'turn') {
+      return `用户：${String(episode.userText ?? '').slice(0, 300)} / 我：${String(episode.selfText ?? '').slice(0, 300)}`;
+    }
+    if (episode.kind === 'decision') {
+      return `（我选择不说话）${String(episode.content ?? episode.title ?? '').slice(0, 300)}`;
+    }
+    if (episode.kind === 'observation') {
+      return `（我调用了工具/看了内容）${String(episode.title ?? '').slice(0, 80)}：${String(episode.content ?? '').slice(0, 240)}`;
+    }
+    return String(episode.title ?? episode.content ?? '').slice(0, 300);
+  }
+
   function enqueue(episode) {
-    if (disposed || !episode || episode.kind !== 'turn') return;
+    if (disposed || !episode || !canRun()) return;
+    if (!['turn', 'decision', 'observation'].includes(episode.kind)) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
@@ -660,6 +705,7 @@ export function createReflector({
   return {
     enqueue,
     processNow,
+    idle: () => active,
     dispose,
     status: () => ({ ...state(), inFlight: running })
   };

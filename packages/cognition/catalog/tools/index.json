@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "domain": "tools",
+  "count": 1,
+  "tools": [
+    {
+      "tool": "tools.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "tools",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "翻工具总目录：看自己到底有哪些工具、各自能做什么。不传参=全部工具的简介；给 domain 只看某个域；给 tool 看单个工具的参数；detail=full 带参数。",
+      "args": {
+        "domain": "可选，例如 bilibili / diary / alarm",
+        "tool": "可选，例如 bili.watch",
+        "detail": "brief（默认，只要简介）| full（带参数）"
+      }
+    }
+  ]
+}

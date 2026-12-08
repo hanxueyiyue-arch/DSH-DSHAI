@@ -118,12 +118,17 @@ window.__ModuleLoader__.load({
       const [acts, setActs] = useState(null);
       const [query, setQuery] = useState('');
       const [form, setForm] = useState({ name: '', gender: '', profileText: '' });
+  // 称呼配置：只影响记忆与提示词里的称呼，不改变 DSH 宿主自身的显示名。
+  const [ownerLabel, setOwnerLabel] = useState('');
+  const [labelDraft, setLabelDraft] = useState('');
       const [preview, setPreview] = useState(null);
       const [importData, setImportData] = useState('');
       const [busy, setBusy] = useState(false);
       const [persona, setPersona] = useState(null);
-      const [prefs, setPrefs] = useState(null);
-      const [prefOpen, setPrefOpen] = useState(false);
+      const [owner, setOwner] = useState(null);
+      const [rulesOpen, setRulesOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [traitsOpen, setTraitsOpen] = useState(false);
       const [diary, setDiary] = useState(null);
       const [chronicle, setChronicle] = useState(null);
       const [reader, setReader] = useState(null);
@@ -146,13 +151,17 @@ window.__ModuleLoader__.load({
         const data = await call('/cognition/api/overview');
         setStatus(data.status || null);
         setIdentity(data.identity || null);
-        setPrefs(data.preferences || null);
+        setOwner(data.owner || null);
         if (data.identity) {
           setForm({
             name: data.identity.name || '',
             gender: data.identity.gender || '',
             profileText: data.identity.profileText || '',
           });
+        }
+        if (data.status && typeof data.status.ownerLabel === 'string') {
+          setOwnerLabel(data.status.ownerLabel);
+          setLabelDraft(prev => (prev === '' ? data.status.ownerLabel : prev));
         }
       }
 
@@ -207,6 +216,21 @@ window.__ModuleLoader__.load({
         } catch (e) { setErr(e.message); }
       }
 
+      async function switchMemory() {
+        setBusy(true); setErr(''); setMsg('');
+        try {
+          await call('/cognition/api/memory-backend/b', { method: 'POST' });
+          await loadOverview();
+          await loadMemories();
+          setMsg('已切换到 B 库，旧记忆和备份已保留。');
+        } catch (error) {
+          await loadOverview().catch(() => {});
+          setErr(error.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
       useEffect(() => {
         // 每次切到"记忆"都重新拉：否则新发生的记忆要刷新整页才看得到。
         if (tab === 'memories') loadMemories();
@@ -235,31 +259,37 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ name: form.name.trim(), gender: form.gender, profileText: form.profileText }),
           });
-          // 后端可能拒绝（人设已锁定）：不能再无条件提示"已保存"
-          if (data && data.ok === false) {
-            setErr(data.reason === 'persona-locked'
-              ? '初始人设已锁定，不能再修改（只能后台改文件）'
-              : `身份未保存：${data.reason || '未知原因'}`);
-            await loadOverview();
-            return;
-          }
           setIdentity(data.identity || data);
           await loadOverview();
-          if (data && data.locked === false) {
-            setMsg('已保存（性别未填，人设尚未锁定）');
-          } else {
-            setMsg('身份已保存，人设已锁定');
-          }
+          setMsg('身份已保存');
         } catch (e) { setErr(e.message); }
-        finally { setBusy(false); }
+        setBusy(false);
       }
+
+  async function saveOwnerLabel() {
+    try {
+      setErr('');
+      const data = await call('/cognition/api/owner-label', {
+        method: 'POST',
+        body: JSON.stringify({ label: labelDraft })
+      });
+      if (data && data.ok) {
+        setOwnerLabel(data.ownerLabel);
+        setMsg('记忆中的称呼已保存');
+      } else {
+        setErr('保存失败：' + ((data && data.reason) || 'unknown'));
+      }
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
 
       async function exportData() {
         setBusy(true); setErr(''); setMsg('');
         try {
           const data = await call('/cognition/api/export', {
             method: 'POST',
-            body: JSON.stringify({ includeActivity: true, includeTrace: true }),
+            body: JSON.stringify({ includeActivity: true, includeTrace: true, includeSiblings: true }),
           });
           const bytes = atob(data.base64);
           const arr = new Uint8Array(bytes.length);
@@ -295,7 +325,10 @@ window.__ModuleLoader__.load({
         setBusy(true); setErr(''); setMsg('');
         try {
           const mode = preview?.canRestoreEmpty ? 'empty-only' : 'overwrite';
-          await call('/cognition/api/import', { method: 'POST', body: JSON.stringify({ base64: importData, mode }) });
+          const res = await call('/cognition/api/import', { method: 'POST', body: JSON.stringify({ base64: importData, mode }) });
+          if (res && res.siblingRestoreDir) {
+            setMsg(`认知数据已恢复；bilibili/budget/bus 的数据已解到：${res.siblingRestoreDir}（需停机后手动放置）`);
+          }
           setPreview(null); setImportData('');
           setMemories(null);
           await loadOverview();
@@ -397,7 +430,7 @@ window.__ModuleLoader__.load({
                 h('div', { style: { fontWeight: 600, fontSize: '15px' } }, identity?.name || '还没有设置身份'),
                 h('div', { style: S.muted }, identity ? `rev ${identity.revision ?? 1} · ${identity.gender || '未填写'}` : '在「身份」里设置名字与自我介绍'))),
             h('div', { style: { ...S.muted, marginTop: '12px' } },
-              `循环：${loop.enabled ? '开启' : '关闭'}${loop.model ? ' · 模型决策' : ''} · 状态根：${status?.root || status?.stateRoot || '（未知）'}`))) : null,
+              `DSHAI ${status?.version ?? ''} · 循环：${loop.enabled ? '开启' : '关闭'}${loop.model ? ' · 模型决策' : ''} · 记忆：${status?.memoryBackend?.mode === 'b' ? 'B 库' : '旧库'}${status?.proactive?.enabled ? ` · 主动：${status.proactive.state}` : ''}${status?.memoryBackend?.migration?.status === 'fallback' ? ' · 迁移失败，已回退旧库' : ''} · 状态根：${status?.root || status?.stateRoot || '（未知）'}`))) : null,
 
         tab === 'identity' ? h('div', null,
           h('div', { style: S.card },
@@ -407,38 +440,69 @@ window.__ModuleLoader__.load({
             h('div', { style: S.muted }, persona?.initial?.gender || '未填写'),
             h('div', { style: { whiteSpace: 'pre-wrap', marginTop: '8px' } }, persona?.initial?.profileText || '（空）')),
           h('div', { style: { ...S.card, marginTop: '12px' } },
+            h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '如何称呼用户（记忆中）'),
+            h('div', { style: { ...S.muted, marginBottom: '8px' } },
+              '修改 DeepSeek Harness 固有的称呼问题：这里改的是她记忆与提示词里对你的称呼，不是 DSH 界面显示的称呼。'),
+            h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+              h('input', {
+                value: labelDraft,
+                placeholder: ownerLabel || '用户',
+                onChange: (e) => setLabelDraft(e.target.value),
+                style: { flex: 1, padding: '6px 8px' }
+              }),
+              h('button', { style: S.btn(), onClick: saveOwnerLabel }, '保存称呼')),
+            h('div', { style: { ...S.muted, marginTop: '6px' } },
+              '当前生效：' + (ownerLabel || '用户') + '（默认「用户」；只影响记忆与提示词，不影响 DSH 自身显示）')),
+          h('div', { style: { ...S.card, marginTop: '12px' } },
             h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '当前（派生，不落盘）'),
             h('div', { style: { whiteSpace: 'pre-wrap' } }, persona?.derived?.summary || '—'),
             h('div', { style: { ...S.muted, marginTop: '8px' } },
               persona?.derived?.basedOn ? '依据：记忆 ' + persona.derived.basedOn.memories + ' / 事实 ' + persona.derived.basedOn.facts + ' / 行动 ' + persona.derived.basedOn.actions + ' / 理解 ' + persona.derived.basedOn.insights : '')),
-          // 偏好与倾向：默认收起，点标题展开/收起。
-          // 上面是用户的偏好与约定（含被确认次数、置信度），下面是她自己长出来的倾向。
-          h('div', { style: { ...S.card, marginTop: '12px' } },
-            h('button', {
-              style: { ...S.btn(), width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
-              onClick: () => setPrefOpen(!prefOpen),
-            },
-              h('span', null, '偏好与倾向',
-                h('span', { style: S.badge }, ((prefs?.items || []).length + (persona?.tendencies || []).length) + ' 条')),
-              h('span', { style: S.muted }, prefOpen ? '点击收起' : '点击展开')),
-            prefOpen ? h('div', { style: { marginTop: '12px' } },
-              h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '用户的偏好与约定'),
-              (prefs?.items || []).length === 0
-                ? h('div', { style: S.empty }, '还没有记录到偏好或约定。')
-                : (prefs.items || []).map((p, i) => h('div', { key: p.id || i, style: S.item },
-                    h('div', { style: { fontWeight: 600 } }, p.title || '（无标题）',
-                      h('span', { style: S.badge }, (Number(p.support) || 1) >= 2 ? '确认 ' + p.support + ' 次' : '说过 1 次'),
-                      Number.isFinite(p.confidence) ? h('span', { style: S.badge }, '置信 ' + p.confidence.toFixed(2)) : null),
-                    p.content ? h('div', { style: { marginTop: '2px', whiteSpace: 'pre-wrap' } }, p.content) : null)),
-              h('div', { style: { fontWeight: 600, margin: '14px 0 6px' } }, '当前倾向（她自己长出来的，只读）'),
-              (persona?.tendencies || []).length === 0
-                ? h('div', { style: S.empty }, '还没有形成稳定倾向。')
-                : (persona.tendencies || []).slice().reverse().map((t, i) => h('div', { key: i, style: S.item },
-                    h('div', { style: { fontWeight: 600 } }, t.label || '（无标签）',
-                      h('span', { style: S.badge }, t.status === 'active' ? '生效' : '待定'),
-                      h('span', { style: S.badge }, '支持 ' + (t.support ?? 0)),
-                      h('span', { style: S.badge }, '置信 ' + (Number(t.confidence) || 0).toFixed(2))),
-                    h('div', { style: { marginTop: '2px' } }, t.statement || '')))) : null),
+          // 约定 / 偏好 / 倾向：三栏各自可折叠，默认收起，均只读（改动只能通过对话让她做）。
+          (() => {
+            const section = (key, title, count, open, setOpen, body) => h('div', { key, style: { ...S.card, marginTop: '12px' } },
+              h('button', {
+                style: { ...S.btn(), width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
+                onClick: () => setOpen(!open)
+              },
+                h('span', null, title, h('span', { style: S.badge }, count + ' 条')),
+                h('span', { style: S.muted }, open ? '点击收起' : '点击展开')),
+              open ? h('div', { style: { marginTop: '12px' } }, body) : null);
+
+            const rulesBody = (owner?.rules?.items || []).length === 0
+              ? h('div', { style: S.empty }, '她还没记下任何约定。')
+              : (owner.rules.items || []).map((row, i) => h('div', { key: row.id || i, style: S.item },
+                  h('div', { style: { fontWeight: 600 } }, row.text || '（空）'),
+                  row.evidence ? h('div', { style: { marginTop: '2px', ...S.muted } }, '原话：' + row.evidence) : null,
+                  h('div', { style: { ...S.muted, marginTop: '2px' } },
+                    '加入：' + (row.at ? fmtTime(row.at) : '—')
+                    + (row.updatedAt && row.updatedAt !== row.at ? ' · 修订：' + fmtTime(row.updatedAt) : ''))));
+
+            const prefsBody = (owner?.preferences?.items || []).length === 0
+              ? h('div', { style: S.empty }, '她还没记下任何偏好。')
+              : (owner.preferences.items || []).map((row, i) => h('div', { key: row.id || i, style: S.item },
+                  h('div', { style: { fontWeight: 600 } }, row.text || '（空）',
+                    h('span', { style: S.badge }, '观察 ' + (Number(row.count) || 1) + ' 次')),
+                  row.evidence ? h('div', { style: { marginTop: '2px', ...S.muted } }, '依据：' + row.evidence) : null,
+                  h('div', { style: { ...S.muted, marginTop: '2px' } },
+                    '加入：' + (row.at ? fmtTime(row.at) : '—')
+                    + (row.updatedAt && row.updatedAt !== row.at ? ' · 修订：' + fmtTime(row.updatedAt) : ''))));
+
+            const traitsBody = (persona?.tendencies || []).length === 0
+              ? h('div', { style: S.empty }, '还没有形成稳定倾向。')
+              : (persona.tendencies || []).slice().reverse().map((t, i) => h('div', { key: i, style: S.item },
+                  h('div', { style: { fontWeight: 600 } }, t.label || '（无标签）',
+                    h('span', { style: S.badge }, t.status === 'active' ? '生效' : '待定'),
+                    h('span', { style: S.badge }, '支持 ' + (t.support ?? 0)),
+                    h('span', { style: S.badge }, '置信 ' + (Number(t.confidence) || 0).toFixed(2))),
+                  h('div', { style: { marginTop: '2px' } }, t.statement || '')));
+
+            return [
+              section('rules', '和' + (ownerLabel || '用户') + '的约定', (owner?.rules?.items || []).length, rulesOpen, setRulesOpen, rulesBody),
+              section('prefs', (ownerLabel || '用户') + '的偏好', (owner?.preferences?.items || []).length, prefsOpen, setPrefsOpen, prefsBody),
+              section('traits', '当前倾向（她自己长出来的，只读）', (persona?.tendencies || []).length, traitsOpen, setTraitsOpen, traitsBody)
+            ];
+          })(),
           h('div', { style: { ...S.card, marginTop: '12px' } },
             h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '变更历史'),
             (persona?.history || []).slice().reverse().map((row, i) => h('div', { key: i, style: S.item },
@@ -454,6 +518,12 @@ window.__ModuleLoader__.load({
           const sorted = filtered.slice().sort((a, b) => memoryTime(b) - memoryTime(a));
           const shown = sorted.slice(0, MEMORY_SHOW_LIMIT);
           return h('div', null,
+            status?.memoryBackend?.mode === 'legacy' && status.memoryBackend.canSwitch
+              ? h('div', { style: { ...S.card, marginBottom: '12px' } },
+                  h('button', { style: S.btn(), disabled: busy, onClick: switchMemory },
+                    busy ? '正在迁移…' : '迁移并切换到 B 库'),
+                  h('div', { style: S.muted }, '先备份并核对旧记忆，迁移成功后立即切换。旧库会保留。'))
+              : null,
             h('div', { style: { display: 'flex', gap: '8px', marginBottom: '10px' } },
               h('input', { style: { ...S.input, flex: 1 }, placeholder: '搜索标题、内容或标签', value: query, onInput: (e) => setQuery(e.target.value) }),
               h('button', { style: S.btn(), onClick: loadMemories }, '刷新')),
@@ -461,12 +531,13 @@ window.__ModuleLoader__.load({
               h('div', { key: m.id, style: S.item },
                 h('div', { style: { fontWeight: 600 } }, m.title || '(无标题)',
                   h('span', { style: S.badge }, m.kind || 'fact'),
-                  m.layer ? h('span', { style: S.badge }, m.layer) : null),
+                  m.layer && m.layer !== m.kind ? h('span', { style: S.badge }, m.layer) : null,
+                  m.status === 'superseded' ? h('span', { style: S.badge }, '历史版本') : null),
                 h('div', { style: { color: C.muted, margin: '2px 0 4px' } }, fmtTime(m.createdAt || m.occurredAt) + (m.tags?.length ? ' · ' + m.tags.join(' / ') : '')),
                 h('div', { style: { whiteSpace: 'pre-wrap' } }, String(m.excerpt || m.content || '').slice(0, 260)))),
             shown.length === 0 ? h('div', { style: S.empty }, '还没有记住什么。') : null,
             sorted.length > MEMORY_SHOW_LIMIT
-              ? h('div', { style: { ...S.muted, marginTop: '10px' } }, `共 ${sorted.length} 条，仅显示最近 ${MEMORY_SHOW_LIMIT} 条。用上面的搜索查找更早的记忆。`)
+              ? h('div', { style: { ...S.muted, marginTop: '10px' } }, `当前已加载的记忆中有 ${sorted.length} 条符合条件，显示最近 ${MEMORY_SHOW_LIMIT} 条。`)
               : null);
         })() : null,
 

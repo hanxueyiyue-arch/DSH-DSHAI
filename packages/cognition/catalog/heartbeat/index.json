@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "domain": "heartbeat",
+  "count": 1,
+  "tools": [
+    {
+      "tool": "heartbeat.set",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "heartbeat",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "调整“当前 tick 时段”的唤醒间隔，单位分钟，1-1440。只影响自己多久被叫醒一次，不对外界做任何事；不能修改时段边界。",
+      "args": {
+        "minutes": "[1"
+      }
+    }
+  ]
+}

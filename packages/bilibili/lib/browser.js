@@ -141,7 +141,6 @@ window.__ModuleLoader__.load({
       const [csrf, setCsrf] = useState('');
       const [form, setForm] = useState(null);
       const [socialOwner, setSocialOwner] = useState('');
-      const [auto, setAuto] = useState(null);
       async function reload() {
         try {
           const r = await fetch(API + '/state', { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } });
@@ -158,14 +157,6 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => { reload(); }, []);
       useEffect(() => { resetScroll('.bb'); }, []);
-      useEffect(() => {
-        let stopped = false;
-        fetch('/dsh-dshai/api/state', { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } })
-          .then(r => r.json())
-          .then(j => { if (!stopped && j?.ok) setAuto(j.data?.automation || null); })
-          .catch(() => { if (!stopped) setAuto(null); });
-        return () => { stopped = true; };
-      }, []);
       async function act(action, fields = {}) {
         if (!csrf) { setError('控制通道尚未就绪，请点上方“刷新”重试。'); return; }
         if (busy) return;
@@ -275,14 +266,21 @@ window.__ModuleLoader__.load({
         h('header', { className: 'bb-hero' },
           h('div', { className: 'bb-avatar' }, '🎬'),
           h('div', { className: 'bb-hero-text' },
-            h('h2', null, 'Bilibili · 助手'),
+            h('h2', null, 'Bilibili'),
             h('p', { className: 'bb-sub' }, '只读浏览与用户私信。扫码登录即授权本次运行的只读浏览；退出登录会撤销全部 B 站操作权限。')),
           h('div', { className: 'bb-toolbar' }, h('button', { className: 'primary', onClick: reload, disabled: busy }, '刷新'))),
         h('div', { className: 'bb-chips' },
           h('span', { className: 'badge' }, 'V' + (d.version || '0.2.1')),
           h('span', { className: 'badge' }, csrf ? '控制通道：就绪' : '控制通道：未就绪'),
           h('span', { className: 'badge' }, '账号：' + (d.services?.account ? '可用' : '未接入')),
-          h('span', { className: 'badge' }, '自主：' + (d.services?.autonomy ? '可用' : '仅手动浏览'))),
+          h('span', { className: 'badge' }, '自主：' + (d.services?.autonomy ? '可用' : '仅手动浏览')),
+          h('span', { className: 'badge' }, '工具：discover / audience / watch / status')),
+        h('section', { className: 'card' },
+          h('h3', null, '本地工具（v' + (d.version || '0.4.0') + '）'),
+          h('div', { className: 'muted' }, 'bili_discover · 热门 / 关键词搜索'),
+          h('div', { className: 'muted' }, 'bili_audience · 视频元数据 + 评论 + 弹幕'),
+          h('div', { className: 'muted' }, 'bili_watch · 看/听视频（含字幕全文）'),
+          h('div', { className: 'muted' }, 'bili_media_status · 能力自检（排障）')),
         error && h('div', { className: 'error' }, error),
         notice && h('div', { className: 'warn' }, notice),
         d.traffic?.until > Date.now() && h('div', { className: 'warn' },
@@ -314,19 +312,6 @@ window.__ModuleLoader__.load({
           h('div', { className: 'muted' }, hasContent
             ? '已随登录自动开放只读浏览。退出登录会立即撤销权限，并中止在途请求。'
             : '登录后自动开放只读浏览；未登录时所有 B 站内容请求都会被拒绝。')),
-        h('section', { className: 'card' },
-          h('h3', null, '自动浏览'),
-          h('div', { className: 'big' }, auto ? (auto.enabled ? '运行中' : '已关闭') : '未读取'),
-          h('div', { className: 'muted' }, auto
-            ? (auto.enabled
-              ? '按作息与配额自主浏览；开启/停止与安全检查在 Autonomy 管理页完成。'
-              : '当前关闭；开启后按作息与配额自主浏览。')
-            : '暂时读不到 Autonomy 状态；不影响登录与私信。'),
-          h('div', { className: 'actions', style: { marginTop: '9px' } },
-            h('a', { className: 'bb-link', href: '/dsh-dshai/', target: '_blank', rel: 'noreferrer' },
-              auto?.enabled ? '打开自主管理页（停止）' : '打开自主管理页（开启）')),
-          h('div', { className: 'muted' },
-            '自动浏览的开启/停止、安全检查和人工闸门在 Autonomy 管理页完成；这里只显示状态并提供入口，避免绕过可信面板。')),
         h('section', { className: 'card' },
           h('h3', null, '浏览配额'),
           h('div', { className: 'big' }, (d.quota?.used ?? 0) + ' 次'),
@@ -475,7 +460,7 @@ window.__ModuleLoader__.load({
     }
     function apply(ctx) {
       ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register(
-        { name: 'settings.section', id: 'dsh-dshai-bilibili', order: 8, label: () => 'Bilibili · 助手' }, Screen
+        { name: 'settings.section', id: 'dsh-dshai-bilibili', order: 8, label: () => 'Bilibili' }, Screen
       )), 'bilibili panel');
     }
     exports.apply = apply;

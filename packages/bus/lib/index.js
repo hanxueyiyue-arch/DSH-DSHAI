@@ -121,11 +121,23 @@ function createDiag() {
 }
 
 
+const BUS_TOOL_ALIASES = Object.freeze({
+  'bilibili.browse': 'bili.browse',
+  'bilibili.discover': 'bili.discover',
+  'bilibili.video': 'bili.audience',
+  'bilibili.audience': 'bili.audience',
+  'bilibili.subtitles': 'bili.watch',
+  'bilibili.watch': 'bili.watch'
+});
+const canonicalBusTool = name => BUS_TOOL_ALIASES[String(name ?? '').trim()] || String(name ?? '').trim();
+
 function normalizeOptions(raw) {
   const config = raw && typeof raw === 'object' ? raw : {};
   const tools = config.tools && typeof config.tools === 'object' ? config.tools : {};
   const allowTools = Array.isArray(config.allowTools)
-    ? config.allowTools.filter(name => typeof name === 'string' && name.length > 0)
+    ? config.allowTools
+      .filter(name => typeof name === 'string' && name.length > 0)
+      .map(canonicalBusTool)
     : null;
   const scheduler = config.scheduler && typeof config.scheduler === 'object' ? config.scheduler : {};
   const ownerSession = config.ownerSession && typeof config.ownerSession === 'object' ? config.ownerSession : {};
@@ -143,7 +155,7 @@ function normalizeOptions(raw) {
       // 多时段初始值；settings.json 存在时以运行配置为准。
       segments: Array.isArray(scheduler.segments) ? scheduler.segments : null,
       // tick 默认带 allowBrowse：cognition 只在 tick 且带此标记时才会把
-      // bilibili.browse 放进 capabilities，她才能自己"去看一眼"。
+      // bili.browse 放进 capabilities，她才能自己"去看一眼"。
       allowBrowse: scheduler.allowBrowse !== false
     },
     ownerSession: {
@@ -238,13 +250,12 @@ export function apply(ctx, rawConfig = {}) {
     return target;
   }
 
-  if (config.tools.bilibili) {    bus.registerTool('bilibili.browse', createBilibiliBrowseTool({
-      timeoutMs: config.tools.timeoutMs,
-      getService: () => (typeof ctx.get === 'function' ? ctx.get('bilibili') : null)
-    }));
-
+  if (config.tools.bilibili) {
     // 她的能力目录里原来只有"看热门"；把 B 站其余只读能力也接进来。
     // 都由 bilibili 插件提供（登录态/风控/内容许可都在插件内部），总线只做适配。
+    bus.registerTool('bili.browse', createBilibiliBrowseTool({
+      getService: () => (typeof ctx.get === 'function' ? ctx.get('bilibili') : null)
+    }));
     for (const tool of createBilibiliExtraTools({
       getService: () => (typeof ctx.get === 'function' ? ctx.get('bilibili') : null)
     })) {
@@ -314,10 +325,19 @@ export function apply(ctx, rawConfig = {}) {
   function bindIfPossible() {
     if (bound) return true;
     const service = typeof ctx.get === 'function' ? ctx.get('cognition') : null;
-    if (!service) return false;
-    bus.bind(service);
-    bound = true;
-    return true;
+    if (!service) {
+      diag({ step: 'bind-miss', hasService: false });
+      return false;
+    }
+    try {
+      bus.bind(service);
+      bound = true;
+      diag({ step: 'bind-ok' });
+      return true;
+    } catch (error) {
+      diag({ step: 'bind-failed', message: String(error?.message ?? error).slice(0, 200) });
+      return false;
+    }
   }
 
   async function submit(intent) {
@@ -337,8 +357,18 @@ export function apply(ctx, rawConfig = {}) {
       // 内核不再硬编码工具名：每次 tick/wake 都把当前工具目录随事件下发。
       capabilitiesOf: () => bus.capabilities(),
       ingest: async (event) => {
-        if (!bindIfPossible()) return;
-        await bus.ingest(event);
+        // 2026-11-30：定时事件必须留痕，否则"tick 有没有发"只能靠猜。
+        if (!bindIfPossible()) {
+          diag({ step: 'tick-dropped', reason: 'cognition-not-bound', eventId: event?.id ?? null });
+          return;
+        }
+        diag({ step: 'tick-emitted', eventId: event?.id ?? null, at: event?.at ?? null });
+        try {
+          await bus.ingest(event);
+        } catch (error) {
+          diag({ step: 'tick-ingest-failed', eventId: event?.id ?? null, message: String(error?.message ?? error).slice(0, 200) });
+          throw error;
+        }
       }
     });
     bus.setScheduler(scheduler.schedule);

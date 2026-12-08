@@ -71,7 +71,7 @@ export function createBilibiliBrowseTool({ getService = null } = {}) {
         if (items.length === 0) {
           return { ok: false, error: { code: 'empty-list', message: 'bilibili 返回的热门列表为空' } };
         }
-        return { ok: true, tool: 'bilibili.browse', via: 'bilibili-service', items };
+        return { ok: true, tool: 'bili.browse', via: 'bilibili-service', items };
       } catch (error) {
         return {
           ok: false,

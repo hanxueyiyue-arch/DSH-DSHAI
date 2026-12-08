@@ -12,6 +12,7 @@ import { careAllowed } from '../self/learning.js';
 import { CONSTITUTION } from '../self-state.js';
 import { buildCatalog } from '../capability/catalog.js';
 import { buildInjection, INJECT_BUDGET_CHARS } from '../capability/inject.js';
+import { formatEvolved } from '../self/persona-evolve.js';
 
 // invoke 冷却：刚看过后这段时间内不再给 invoke，避免"问看到了什么 → 又去看一遍"。
 const INVOKE_COOLDOWN_MS = 60_000;
@@ -61,23 +62,75 @@ function findDue(memories, now) {
   );
 }
 
-function recallForModel(recall) {
+export function recallForModel(recall) {
   return {
     items: (recall?.items ?? []).map(item => ({
       id: item.id,
       title: item.title,
-      excerpt: item.excerpt ?? String(item.content ?? '').slice(0, 160),
+      excerpt: String(item.excerpt ?? item.content ?? item.text ?? '').slice(0, 160),
       // 让模型知道每条记忆"多旧"：没有日期，"三天前说要 A、昨天改口说 B"在它眼里是两条等重陈述。
       ...(item.date ? { date: item.date } : {}),
       kind: item.kind,
       layer: item.layer,
       score: item.score
-    }))
+    })),
+    // 原话查询（D4）：把查到的编号与逐字原文一并交给模型，方便它引用而不是复述。
+    ...(recall?.history
+      ? {
+          history: {
+            keyword: recall.history.keyword ?? null,
+            found: (recall.history.found ?? []).map(item => ({
+              ref: item.ref ?? null,
+              time: item.time ?? null,
+              dir: item.dir ?? null,
+              text: item.text ?? ''
+            })),
+            verbatim: recall.history.verbatim
+              ? {
+                  ref: recall.history.verbatim.ref ?? null,
+                  time: recall.history.verbatim.time ?? null,
+                  dir: recall.history.verbatim.dir ?? null,
+                  text: recall.history.verbatim.text ?? ''
+                }
+              : null,
+            ...(recall.history.error ? { error: recall.history.error } : {})
+          }
+        }
+      : {})
+  };
+}
+
+export function focusForModel(focus) {
+  if (!focus || typeof focus !== 'object' || !focus.activityId) return null;
+  return {
+    activityId: focus.activityId,
+    goal: String(focus.goal ?? ''),
+    checkpoint: String(focus.checkpoint ?? ''),
+    unfinished: Array.isArray(focus.unfinished) ? focus.unfinished.slice(0, 5) : [],
+    refs: Array.isArray(focus.refs) ? focus.refs.slice(0, 5) : [],
+    status: focus.status === 'suspended' ? 'suspended' : 'active'
   };
 }
 
 // 固定通道：最近看过的内容直接进上下文，不依赖检索能不能命中。
 // 问"你看到什么/刚才干了什么"时，这就是她的事实来源。
+// 对话窗口：最近 6 轮给原文（保证连续性），更早的压成摘要（省预算）。
+const RECENT_RAW_ROUNDS = 6;
+const RECENT_SUMMARY_LINE_CHARS = 40;
+
+// 把更早的几轮压成一行摘要：只留"谁、大概说了什么"，不再是原文。
+export function summarizeOlderRounds(rows) {
+  const list = (Array.isArray(rows) ? rows : []).filter(row => row && row.line);
+  if (list.length === 0) return null;
+  const parts = list.map(row => {
+    const time = Number(row.at) ? new Date(Number(row.at)).toLocaleTimeString('zh-CN', { hour12: false }).slice(0, 5) : '--:--';
+    const who = row.kind === 'turn' ? (row.selfText ? '我' : '对话') : row.kind === 'decision' ? '我' : '观察';
+    const body = String(row.line ?? '').replace(/\s+/g, ' ').trim().slice(0, RECENT_SUMMARY_LINE_CHARS);
+    return `${time} ${who}：${body}`;
+  });
+  return `更早 ${list.length} 轮摘要：${parts.join('；')}`;
+}
+
 const RECENT_OBSERVATION_LIMIT = 3;
 const RECENT_OBSERVATION_CHARS = 1200;
 // 最新一条给足空间（字幕/搜索结果都靠它），旧的多条只留摘要。
@@ -107,35 +160,25 @@ export function recentObservationsOf(memories, { limit = RECENT_OBSERVATION_LIMI
   return out;
 }
 
-// 「基本约定」常驻块：偏好层的记忆不再和几百条一起靠召回抢位。
-// 依据（2026-11-24 实测）：44 条偏好、2003 字符，只有 41%（18 条）被召回过至少一次，26 条从未被召回。
-// 这里按重要度优先、时间次之排序，压到 maxChars 以内，超出的不截断句子而是整条丢弃并计数。
-export const CORE_PREFERENCE_CHARS = 2000;
-export function buildCorePreferences(memories, { maxChars = CORE_PREFERENCE_CHARS, limit = 40 } = {}) {
-  const rows = (Array.isArray(memories) ? memories : [])
-    .filter(row => row && !row.archivedAt && row.layer === 'preference')
-    .filter(row => String(row.title ?? '').trim() || String(row.content ?? '').trim())
-    // 排序：重要度 → 支持度（用户确认过几次）→ 置信 → 时间。
-    // 有了 support 之后，"被反复确认过的约定"应该比"只说过一次"更靠前，不容易被挤出 2000 字符上限。
-    .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0)
-      || (Number(b.support) || 1) - (Number(a.support) || 1)
-      || (Number(b.confidence) || 0) - (Number(a.confidence) || 0)
-      || (Number(b.occurredAt) || 0) - (Number(a.occurredAt) || 0));
-  const out = [];
-  let used = 0;
-  let dropped = 0;
-  for (const row of rows) {
-    if (out.length >= limit) { dropped += 1; continue; }
-    const support = Number(row.support) || 1;
-    const line = String(row.title ?? '').trim().slice(0, 60)
-      + (String(row.content ?? '').trim() ? '：' + String(row.content).trim().slice(0, 120) : '')
-      + (support >= 2 ? `（用户确认过 ${support} 次）` : '');
-    const size = [...line].length;
-    if (used + size > maxChars) { dropped += 1; continue; }
-    out.push({ id: row.id, line });
-    used += size;
+
+// 统一"这一轮为什么醒"。四种来源：
+//   interval     定时唤醒（每 30 分钟，没有额外原因）
+//   alarm        用户设的闹钟到点
+//   tool-result  工具结果回来后接着想
+//   inner        内在触发（新记忆 / 习惯到点 / 倾向变化 / 想明白一件事）
+export function wakeOf(event) {
+  const type = event?.type;
+  const payload = event?.payload ?? {};
+  const text = typeof payload.reason === 'string' && payload.reason.trim() ? payload.reason.trim().slice(0, 200) : null;
+  if (type === 'self-turn') return { wakeSource: 'inner', wakeReason: text };
+  if (type !== 'tick') return null;
+  const source = typeof payload.source === 'string' && payload.source ? payload.source : 'interval';
+  if (source === 'alarm') return { wakeSource: 'alarm', wakeReason: text };
+  if (source === 'self') {
+    const tool = typeof payload.origin?.tool === 'string' ? payload.origin.tool : null;
+    return { wakeSource: 'tool-result', wakeReason: tool ? `工具结果回来了（${tool}）` : (text ?? '工具结果回来了') };
   }
-  return { items: out, chars: used, total: rows.length, dropped };
+  return { wakeSource: 'interval', wakeReason: null };
 }
 
 export function buildModelInput({
@@ -144,6 +187,7 @@ export function buildModelInput({
   cues,
   affect,
   self,
+  focus = null,
   memories,
   now,
   timeZone,
@@ -158,7 +202,12 @@ export function buildModelInput({
   drives = null,
   skills = null,
   pendingSearch = [],
-  nextTools = []
+  nextTools = [],
+  roundState = null,
+  evolvedPersona = null,
+  diaryMaterial = null,
+  ownerLists = null,
+  associatedRecall = null
 }) {
   // 刚看过的内容应该靠观察记忆回答，而不是再去看一遍。
   // 这里做确定性冷却：最近一次 invoke 之后的冷却期内，不提供 invoke 能力，
@@ -178,7 +227,7 @@ export function buildModelInput({
   const baseInjection = buildInjection({
     catalog,
     skills,
-    // 上一轮搜索结果 + 下一步该用的工具（例如搜完视频后把 bilibili.video 摆到手边）
+    // 上一轮搜索结果 + 下一步该用的工具（例如搜完视频后把 bili.audience 摆到手边）
     pending: [...(Array.isArray(pendingSearch) ? pendingSearch : []), ...(Array.isArray(nextTools) ? nextTools : [])],
     budgetChars: INJECT_BUDGET_CHARS
   });
@@ -190,10 +239,37 @@ export function buildModelInput({
     if ((action === 'search' || action === 'describe') && catalog.total === 0) return false;
     return true;
   });
+  // P3-2：最近对话拆成"最近 6 轮原文 + 更早 6 轮摘要"。
+  const recentRows = Array.isArray(recent) ? recent : [];
+  const olderSummary = recentRows.length > RECENT_RAW_ROUNDS
+    ? summarizeOlderRounds(recentRows.slice(0, recentRows.length - RECENT_RAW_ROUNDS))
+    : null;
+
+  // P3：动作回合的"手头状态"——按这一轮可用工具过滤（做什么注入什么）。
+  // 闹钟：只有能操作闹钟时才给清单；日记：只有能写/读日记时才给今天那篇的状态。
+  const availableTools = new Set((catalog.items || []).map(item => String(item.tool ?? '')));
+  const hasToolFamily = prefix => [...availableTools].some(name => name.startsWith(prefix));
+  const filteredRoundState = (() => {
+    if (!roundState || typeof roundState !== 'object') return null;
+    const out = {};
+    if (Array.isArray(roundState.alarms) && hasToolFamily('alarm.')) {
+      out.alarms = roundState.alarms;
+      if (Number.isFinite(Number(roundState.alarmCount))) out.alarmCount = Number(roundState.alarmCount);
+    }
+    if (roundState.diary !== undefined && hasToolFamily('diary.')) out.diary = roundState.diary;
+    if (roundState.watching) out.watching = roundState.watching;
+    if ((event.type === 'tick' || event.type === 'self-turn') && Array.isArray(roundState.recentActions)) {
+      out.recentActions = roundState.recentActions;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  })();
+
   // 输入顺序就是她思考的顺序：先情境，再"刚刚发生"，再"记得/在意"，
   // 最后才是"手边工具"。工具是手段，不是任务。
   return {
     // ---- 情境 ----
+    ...(filteredRoundState ? { roundState: filteredRoundState } : {}),
+    ...(diaryMaterial ? { diaryMaterial } : {}),
     time: timeContext(now, timeZone),
     timeZone: timeZone ?? '',
     // 只给事实，不设门槛：几点、多久没说话、最近谁说了多少、有没有回。
@@ -226,9 +302,17 @@ export function buildModelInput({
       ? { wakeReason: event.payload.reason.trim().slice(0, 200) }
       : {}),
     // self-turn：她自己开的回合，把触发原因带进来（不是 timer，也不是用户消息）。
-    ...(event.type === 'self-turn' && typeof event?.payload?.reason === 'string' && event.payload.reason.trim()
-      ? { initiateReason: event.payload.reason.trim().slice(0, 200) }
-      : {}),
+    // ①：四种唤醒来源统一成 wakeSource + wakeReason（原来只有 self-turn 有 initiateReason）
+    ...(() => {
+      const wake = wakeOf(event);
+      const base = wake ? { wakeSource: wake.wakeSource, wakeReason: wake.wakeReason } : {};
+      // 2026-11-30：搜索/查参数后的后续回合，把「为什么搜」一起带进来，
+      // 否则她会把搜索理解成别的事（实测回了完全无关的旧话题）。
+      const trigger = event?.payload?.trigger?.text
+        ? { trigger: { kind: String(event.payload.trigger.kind ?? 'owner-message'), text: String(event.payload.trigger.text).slice(0, 500) } }
+        : {};
+      return { ...base, ...trigger };
+    })(),
     due: due ? { id: due.id, title: due.title, followUpAt: due.followUpAt } : null,
     // 软门禁：到期的旧事有多强、门槛多高。偏弱时由她自己决定提不提。
     careGate: (() => {
@@ -240,8 +324,11 @@ export function buildModelInput({
     })(),
     // ---- 你记得 / 在意 ----
     recall: recallForModel(recall),
-    // 最近的真实往来：只给“谁说了什么”，按时间升序；response 里不许出现这里没有的对话。
-    recent: recent.map(item => ({
+    // D3 工作记忆：让模型知道"当前这件事做到哪了"，而不是每轮从零拼。
+    ...(focusForModel(focus) ? { focus: focusForModel(focus) } : {}),
+    // 最近的真实往来：最近 6 轮给原文（连续性），更早 6 轮压成摘要；
+    // response 里不许出现这里没有的对话。
+    recent: recentRows.slice(-RECENT_RAW_ROUNDS).map(item => ({
       id: item.id,
       at: item.at,
       kind: item.kind,
@@ -250,22 +337,36 @@ export function buildModelInput({
       title: item.title,
       line: item.line
     })),
+    ...(olderSummary ? { recentSummary: olderSummary } : {}),
     // 固定通道：最近看过的东西，不参与检索打分，直接进上下文。
     recentObservations: recentObservationsOf(memories, { maxChars: RECENT_OBSERVATION_CHARS }),
-    // 固定通道：基本约定（偏好层）常驻，不靠召回。
-    preferences: buildCorePreferences(memories).items.map(item => item.line),
+    // 固定通道：她自己整理的约定与偏好，每轮常驻、不靠召回（只给 text）。
+    ...(associatedRecall && Array.isArray(associatedRecall.items) && associatedRecall.items.length > 0
+      ? { associatedRecall: associatedRecall.items.map(item => ({ text: item.text, weak: item.weak === true })) }
+      : {}),
+    ownerRules: Array.isArray(ownerLists?.rules) ? ownerLists.rules : [],
+    ownerPreferences: Array.isArray(ownerLists?.preferences) ? ownerLists.preferences : [],
+    // 她排的事：给自然语言正文（去掉"计划："前缀），办完就消失。
     openLoops: openLoops.map(item => ({
       memoryId: item.memoryId,
-      title: item.title,
+      text: String(item.content ?? '').trim().slice(0, 240) || String(item.title ?? '').replace(/^计划：/, ''),
+      selfPlan: item.selfPlan === true,
       dueAt: item.dueAt,
       state: item.state
     })),
-    // 近两篇日记：只作自述背景与语气连续性参考，不是事实依据。
-    diary: diary.map(item => ({
-      id: item.id,
-      day: item.day,
-      content: String(item.content ?? '').slice(0, 400)
-    })),
+    // 日记固定块：今天 + 昨天各自全篇（每天上限 2000 字），只作自述背景，不是事实依据。
+    // 写日记那一轮用 diaryMaterial，这里跳过，避免重复。
+    ...(diaryMaterial
+      ? {}
+      : {
+        diary: diary.map(item => ({
+          day: item.day,
+          label: item.label,
+          chars: item.chars,
+          truncated: item.truncated === true,
+          content: String(item.content ?? '')
+        }))
+      }),
     // 已提交的长期理解：只作背景，不是事实依据。
     insights: insights.map(item => ({
       id: item.id,
@@ -273,6 +374,11 @@ export function buildModelInput({
       content: String(item.content ?? '').slice(0, 240)
     })),
     // 已提交的可演化倾向：暂定背景，不是身份事实，也不得反过来自我强化。
+    // 人设（2026-11-30）：已经从倾向晋升的稳定特质，按它行事，不再当"新倾向"犹豫。
+    ...(() => {
+      const list = formatEvolved(evolvedPersona, { limit: 20, maxChars: 2000 });
+      return list.length > 0 ? { personaEvolved: list } : {};
+    })(),
     traits: traits.map(item => ({
       id: item.id,
       label: item.label,
@@ -452,7 +558,7 @@ export function createModelDecide({
     });
     if (!checked.ok) {
       // 她猜了一个目录里没有的工具名：不要整轮回退，转成一次 search，
-      // 下一轮把真实存在的候选工具带回来（例如把 bilibili.search 纠正到 bilibili.discover）。
+      // 下一轮把真实存在的候选工具带回来（例如把 bilibili.search 纠正到 bili.discover）。
       const guessed = typeof raw?.tool === 'string' ? raw.tool.trim() : '';
       const actions = Array.isArray(input?.allowedActions) ? input.allowedActions : [];
       if (checked.error === 'model-tool-not-allowed' && guessed && actions.includes('search')) {

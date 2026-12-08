@@ -1,0 +1,319 @@
+{
+  "schema": 1,
+  "generatedBy": "packages/cognition/scripts/build-catalog.mjs",
+  "counts": {
+    "total": 18,
+    "bus": 18,
+    "dsh": 0
+  },
+  "tools": [
+    {
+      "tool": "alarm.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "列出她自己的闹钟（每天固定时间），含 id、时间、说明、今天是否已响过。",
+      "args": {}
+    },
+    {
+      "tool": "alarm.remove",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "删掉一个闹钟；需要先用 alarm.list 拿到 id。",
+      "args": {
+        "id": "alarm.list 返回的 id"
+      }
+    },
+    {
+      "tool": "alarm.set",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "设一个每天固定时间的闹钟（例如每天 08:00 写日记）。只影响她自己的日程，不对外界做事。",
+      "args": {
+        "time": "HH:MM，24 小时制，例如 08:00",
+        "label": "可选，一句话说明这个闹钟是干嘛的（≤60 字）"
+      }
+    },
+    {
+      "tool": "bili.audience",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bilibili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "看视频“是什么 + 观众在说什么”：元数据（标题/简介/UP/统计）+ 最多 5 条评论 + 弹幕统计与样本；只读。",
+      "args": {
+        "bvid": "BV 号",
+        "cid": "分 P 的 cid；省略取视频首页",
+        "aid": "av 号；省略取视频首页",
+        "commentLimit": "评论条数 1-5，默认 5",
+        "danmakuLimit": "最多解析弹幕条数 1-50000，默认 2000"
+      }
+    },
+    {
+      "tool": "bili.discover",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bilibili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "发现 B 站视频：mode=hot 看热门（最多 5 条），mode=search 按关键词搜（最多 5 条，带挡下原因）；只读，不下载、不播放。",
+      "args": {
+        "mode": "hot（默认）或 search",
+        "keyword": "search 模式必填，最多 80 字",
+        "limit": "返回条数 1-5，默认 3",
+        "order": "search 排序：totalrank（默认）/ click / pubdate"
+      }
+    },
+    {
+      "tool": "bili.media_status",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bilibili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "自检「看视频」能力：ffmpeg、本地语音识别模型、视觉模型通道、缓存目录是否就绪；不联网。仅在取帧/转写失败时排障用。",
+      "args": {}
+    },
+    {
+      "tool": "bili.watch",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bilibili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "真正看/听视频：字幕覆盖率够用字幕，否则本地转写；画面取帧描述；默认读 3 分钟，可续读。textOnly=true 时只读字幕全文（from/to/maxChars/full）。只读。",
+      "args": {
+        "bvid": "BV 号",
+        "page": "第几 P，默认 1；上一 P 读完时按提示传 2/3…",
+        "from": "起始秒；省略时接着上次读到的位置",
+        "to": "textOnly 时的字幕结束秒；省略到结尾",
+        "seconds": "本段读多久（秒），60-600，默认 180",
+        "textOnly": "只读字幕全文，不取画面/音频",
+        "full": "textOnly 时返回全部字幕正文",
+        "maxChars": "textOnly 正文字数上限 500-12000，默认 4000",
+        "cid": "textOnly 的分 P cid；省略取首页",
+        "frames": "是否抽关键帧描述画面（默认 true）",
+        "autoNextPage": "自动跨 P：当前 P 读完继续下一 P（最多 3 个，默认关）",
+        "diarize": "做说话人分离（需配置模型）",
+        "asrEngine": "sensevoice（默认）/ whisper",
+        "emotionModel": "sensevoice（默认）/ emotion2vec",
+        "readText": "读字模式：1080p + 文字优先提示词",
+        "quality": "auto / 360 / 480 / 720 / 1080"
+      }
+    },
+    {
+      "tool": "diary.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "diary",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "列出自己的日记（最新在前），含 id、日期、字数、修订数、是否可改。",
+      "args": {
+        "limit": "[1, 100]"
+      }
+    },
+    {
+      "tool": "diary.read",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "diary",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "读一篇日记的正文；history=true 时附带最近几次修订（看自己改了什么）。",
+      "args": {
+        "id": "日记 id，例如 d-20261121",
+        "history": "true 时附带修订历史"
+      }
+    },
+    {
+      "tool": "diary.write",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "diary",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "写自己的日记。mode=create 新建（今天，或补写前一天）；mode=append 在今天末尾接着写；mode=revise 重写今天这篇（旧版会保留）。过去的日记已锁定，不能改。",
+      "args": {
+        "mode": "create | append | revise",
+        "day": "YYYY-MM-DD，默认今天；create 时最多补前一天",
+        "text": "日记正文，单篇 ≤20KB，写不下就新开一篇",
+        "mood": "可选，情绪标签（≤30 字）"
+      }
+    },
+    {
+      "tool": "heartbeat.set",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "heartbeat",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "调整“当前 tick 时段”的唤醒间隔，单位分钟，1-1440。只影响自己多久被叫醒一次，不对外界做任何事；不能修改时段边界。",
+      "args": {
+        "minutes": "[1"
+      }
+    },
+    {
+      "tool": "history.query",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "history",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "翻自己过去的记录：用户说过什么、自己说过什么、做过什么。按日期查那天（先给全貌，按时间段分组），按关键字查（由近到远）。用户说\"不对\"时用 mode=retry 换方向，说\"还有呢\"时用 mode=more 往后翻。要核对原话时，把结果里的 ref 原样传回来（配 offset 继续往后读）。",
+      "args": {
+        "channel": "可选：bili-dm / qq；省略=全部通道",
+        "date": "可选：YYYY-MM-DD（北京时间）",
+        "keyword": "可选：关键字，最长 40 字",
+        "limit": "返回条数，默认 8，最多 12",
+        "mode": "reshow（默认，不排除）| retry（换方向，排除已看过）| more（继续往后翻）",
+        "scope": "chat（默认：对话）| action（做过的事）| all",
+        "ref": "可选：搜索结果里的 ref 原样传回，按引用读取逐字原文",
+        "offset": "可选：按引用读取时的字符串偏移，默认 0"
+      }
+    },
+    {
+      "tool": "owner.add",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "新增一条约定或偏好。约定=用户明确要求、能检验你有没有做到的规则；偏好=用户的喜好与感受。必须带 evidence（用户原话或你观察到的依据）。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "text": "一句话写清楚（≤300 字）",
+        "evidence": "用户的原话引用，或你观察到这条偏好的依据"
+      }
+    },
+    {
+      "tool": "owner.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "看你现在记着的约定与偏好：和用户的约定、用户的偏好各有哪些（含 id、内容、加入时间、引用/依据、次数）。整理前先看这一份。",
+      "args": {
+        "kind": "可选：rules / preferences；不给就两个都列"
+      }
+    },
+    {
+      "tool": "owner.remove",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "删掉一条不再适用的约定或偏好。要写清 reason：为什么删（过时/记错/用户要求删）。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "id": "owner.list 返回的 id",
+        "reason": "为什么删（≤200 字）"
+      }
+    },
+    {
+      "tool": "owner.update",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "owner",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "修改已有的一条约定或偏好（不改已有条目请用 owner.add）。要写清 note：为什么改。返回里会带当前完整清单。",
+      "args": {
+        "kind": "rules（和用户的约定）或 preferences（用户的偏好）",
+        "id": "owner.list 返回的 id",
+        "text": "可选：新的表述（不给就只改 evidence/note）",
+        "evidence": "可选：新的原话/依据",
+        "note": "为什么改（≤200 字）"
+      }
+    },
+    {
+      "tool": "tick.schedule",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "tick",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "查看自己的 tick 时段表：各段起止、间隔、当前段和下一次 tick 时间。",
+      "args": {}
+    },
+    {
+      "tool": "tools.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "tools",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "翻工具总目录：看自己到底有哪些工具、各自能做什么。不传参=全部工具的简介；给 domain 只看某个域；给 tool 看单个工具的参数；detail=full 带参数。",
+      "args": {
+        "domain": "可选，例如 bilibili / diary / alarm",
+        "tool": "可选，例如 bili.watch",
+        "detail": "brief（默认，只要简介）| full（带参数）"
+      }
+    }
+  ]
+}

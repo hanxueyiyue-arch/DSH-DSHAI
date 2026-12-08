@@ -43,7 +43,6 @@ export const JOURNAL_LIMITS = Object.freeze({
 /** 项目时间语义：北京时间 UTC+8（IANA 标识是 Asia/Shanghai，库里没有 Asia/Beijing）。 */
 export const PROJECT_TZ_OFFSET_MINUTES = 480;
 
-const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const DIARY_ID = /^d-[0-9a-z-]{6,64}$/;
 const MAX_TITLE = 120;
 const MAX_MOOD = 30;
@@ -86,181 +85,14 @@ function inside(dataDir, ...parts) {
 const ensure = dir => { mkdirSync(dir, { recursive: true }); return dir; };
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex');
 
-/* ---------------------------------- 经历 ---------------------------------- */
-
-export function experiencePath(dataDir, day, part = 1) {
-  if (!DAY.test(day)) throw new Error('experience day must be YYYY-MM-DD');
-  return inside(dataDir, EXPERIENCE_DIR, part <= 1 ? `${day}.jsonl` : `${day}-${part}.jsonl`);
-}
-
-/**
- * 追加一条经历事件。
- *
- * `id` 必须是已有的稳定经历 ID（`sourceEventId`），而不是新造一个——
- * 这样事件层和记忆层指向同一个经历，重放/对账才有意义。
- */
-export function appendExperience(dataDir, entry = {}) {
-  const { id, kind, at, title = '', content = '', tags = '', source = null, memoryId = null, outcome = null } = entry;
-  if (!isText(id) || id.length > 160) return { ok: false, reason: 'bad-id', detail: 'id 必须是稳定的经历 ID（≤160）' };
-  if (!isText(kind)) return { ok: false, reason: 'bad-kind', detail: 'kind 必填' };
-  if (!isText(content)) return { ok: false, reason: 'empty-content', detail: 'content 必填' };
-  const day = dayOf(at);
-  const iso = toIso(at);
-  if (!day || !iso) return { ok: false, reason: 'bad-time', detail: 'at 不是可解析的时间' };
-
-  const record = {
-    id, kind, at: iso, day,
-    title: clip(title, MAX_TITLE), content,
-    ...(tags ? { tags: clip(tags, 200) } : {}),
-    ...(memoryId ? { memoryId } : {}),
-    ...(outcome ? { outcome } : {}),
-    ...(source ? { source } : {}),
-    sha256: sha256(content),
-  };
-
-  try {
-    ensure(inside(dataDir, EXPERIENCE_DIR));
-    let part = 1;
-    let file = experiencePath(dataDir, day, part);
-    // 单文件上限：超了就在同一天开新分片，绝不原地截断已有记录。
-    while (existsSync(file) && statSync(file).size + Buffer.byteLength(JSON.stringify(record)) + 1 > JOURNAL_LIMITS.experienceChunkBytes) {
-      part += 1;
-      file = experiencePath(dataDir, day, part);
-      if (part > 99) return { ok: false, reason: 'chunk-limit', detail: '同一天分片过多' };
-    }
-    appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8');
-    return { ok: true, id, file, part, day };
-  } catch (error) {
-    return { ok: false, reason: 'write-failed', detail: String(error?.message ?? error) };
-  }
-}
-
-/** 读某一天的原始经历；坏行单独报告，不因为一行坏掉丢掉整天。 */
-export function readExperience(dataDir, day) {
-  if (!DAY.test(day)) throw new Error('experience day must be YYYY-MM-DD');
-  const entries = [];
-  const badLines = [];
-  let part = 1;
-  for (; part <= 99; part += 1) {
-    const file = experiencePath(dataDir, day, part);
-    if (!existsSync(file)) break;
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
-    lines.forEach((line, index) => {
-      if (!line.trim()) return;
-      try {
-        entries.push(JSON.parse(line));
-      } catch {
-        badLines.push({ file, line: index + 1 });
-      }
-    });
-  }
-  return { entries, badLines, parts: Math.max(0, part - 1) };
-}
-
-export function listExperienceDays(dataDir) {
-  const dir = inside(dataDir, EXPERIENCE_DIR);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .map(name => /^(\d{4}-\d{2}-\d{2})(?:-\d+)?\.jsonl$/.exec(name))
-    .filter(Boolean)
-    .map(match => match[1])
-    .filter((day, index, all) => all.indexOf(day) === index)
-    .sort();
-}
-
-/** 读出全部经历事件（按天升序、片内原序）。 */
-export function readAllExperience(dataDir) {
-  const entries = [];
-  const badLines = [];
-  for (const day of listExperienceDays(dataDir)) {
-    const got = readExperience(dataDir, day);
-    entries.push(...got.entries);
-    badLines.push(...got.badLines);
-  }
-  return { entries, badLines };
-}
-
-/**
- * 只读对账：`state.memories` 是权威，`experience/` 是追加镜像。
- *
- * 报告三类问题，**不修改任何东西**：
- *   missing       主记忆里有、镜像里没有
- *   duplicate     同一稳定 ID 出现多次
- *   hashMismatch  同一 ID 的正文哈希对不上（不静默覆盖）
- */
-export function reconcileExperience(dataDir, memories = []) {
-  const events = readAllExperience(dataDir).entries;
-  const byId = new Map();
-  for (const event of events) {
-    if (!event || typeof event.id !== 'string') continue;
-   byId.set(event.id, [...(byId.get(event.id) || []), event]);
-  }
-  const missing = [];
-  const hashMismatch = [];
-  const duplicate = [];
-  for (const [id, list] of byId) {
-    if (list.length > 1) duplicate.push({ id, count: list.length });
-  }
-  for (const memory of memories) {
-    const id = memory?.sourceEventId;
-    if (typeof id !== 'string' || !id) continue;
-    const list = byId.get(id);
-    if (!list || list.length === 0) { missing.push({ id, memoryId: memory.id ?? null }); continue; }
-    const expected = sha256(String(memory.content ?? ''));
-    // 两种不一致都要报：
-    //   1) 事件自身的 sha256 与它的正文对不上 → 文件被改过（完整性）；
-    //   2) 事件正文与权威记忆的正文对不上 → 镜像与 state 分叉（一致性）。
-    const tampered = list.filter(event => event.sha256 !== sha256(String(event.content ?? '')));
-    const diverged = list.filter(event => event.sha256 === sha256(String(event.content ?? ''))
-      && event.sha256 !== expected);
-    if (tampered.length > 0 || diverged.length > 0) {
-      hashMismatch.push({
-        id,
-        memoryId: memory.id ?? null,
-        expected,
-        found: list.map(event => event.sha256 ?? null),
-        reason: tampered.length > 0 ? 'event-tampered' : 'mirror-diverged',
-      });
-    }
-  }
-  return { ok: true, total: events.length, memories: memories.length, missing, duplicate, hashMismatch };
-}
-
-/**
- * 幂等补齐：只补 `missing`，遇到 `hashMismatch` 一律跳过并报告，绝不覆盖。
- * 供隔离环境演练使用；正式环境必须由用户授权后再调用。
- */
-export function backfillExperience(dataDir, memories = [], { at = new Date().toISOString() } = {}) {
-  const report = reconcileExperience(dataDir, memories);
-  const conflictIds = new Set(report.hashMismatch.map(item => item.id));
-  const appended = [];
-  const skipped = [];
-  const byId = new Map(memories.map(memory => [memory?.sourceEventId, memory]).filter(([id]) => typeof id === 'string' && id));
-  for (const item of report.missing) {
-    if (conflictIds.has(item.id)) { skipped.push({ id: item.id, reason: 'hash-conflict' }); continue; }
-    const memory = byId.get(item.id);
-    const result = appendExperience(dataDir, {
-      id: item.id,
-      kind: memory?.kind || 'unknown',
-      at: memory?.createdAt || at,
-      title: memory?.title || '',
-      content: memory?.content || '',
-      tags: memory?.tags || '',
-      source: { backfilled: true },
-      memoryId: memory?.id ?? null,
-    });
-    if (result.ok) appended.push(item.id); else skipped.push({ id: item.id, reason: result.reason });
-  }
-  return { ok: true, appended, skipped, conflicts: report.hashMismatch.map(item => item.id) };
-}
-
 /* ---------------------------------- 日记 ---------------------------------- */
 
 const diaryIndexPath = dataDir => inside(dataDir, DIARY_DIR, 'index.json');
 // 一篇逻辑日记可以有多段物理文件：第 1 段沿用旧命名 `<day>-<id>.md`（向后兼容），
 // 第 2 段起是 `<day>-<id>-p2.md`。它们属于**同一篇**日记，共用一个 id 与一个索引条目。
+// 新写入按「年月目录 + 日文件」：`<YYYY-MM>/<YYYY-MM-DD>-<id>.md`，与台账布局一致。
 const diaryBodyPath = (dataDir, day, id, part = 1) =>
-  inside(dataDir, DIARY_DIR, part <= 1 ? `${day}-${id}.md` : `${day}-${id}-p${part}.md`);
+  inside(dataDir, DIARY_DIR, String(day).slice(0, 7), part <= 1 ? `${day}-${id}.md` : `${day}-${id}-p${part}.md`);
 
 const entryFiles = entry => {
   if (Array.isArray(entry?.files) && entry.files.length > 0) return entry.files;
@@ -317,7 +149,7 @@ function dropPlan(plan) {
  *   否则把 `prev/` 里的旧正文写回、删掉多出来的新分片（回到"全旧"）。
  *
  * 只处理 `.staging/` 下有计划的操作；孤儿文件不在这里删，交给 `rebuildDiaryIndex`
- * 与 `verifyJournal` 报告——静默删除用户写过的东西比留一个可见的问题更糟。
+ * 报告——静默删除用户写过的东西比留一个可见的问题更糟。
  */
 export function recoverJournal(dataDir) {
   const recovered = [];
@@ -355,36 +187,6 @@ export function recoverJournal(dataDir) {
     }
   }
   return { ok: true, recovered };
-}
-
-/** 只读一致性检查：索引 ↔ 分片 ↔ 字节数，外加"索引里没有的正文文件"。 */
-export function verifyJournal(dataDir) {
-  const index = readDiaryIndex(dataDir);
-  const issues = [];
-  const onDisk = new Map();
-  for (const file of listDiaryFiles(dataDir)) {
-    if (!onDisk.has(file.id)) onDisk.set(file.id, []);
-    onDisk.get(file.id).push(file);
-  }
-  for (const entry of index.entries) {
-    const files = entryFiles(entry);
-    let total = 0;
-    let missing = 0;
-    for (const rel of files) {
-      const full = inside(dataDir, DIARY_DIR, rel);
-      if (!existsSync(full)) { missing += 1; continue; }
-      total += statSync(full).size;
-    }
-    if (missing > 0) issues.push({ kind: 'missing-file', id: entry.id, missing });
-    else if (Number.isFinite(entry.bytes) && total !== entry.bytes) {
-      issues.push({ kind: 'byte-mismatch', id: entry.id, index: entry.bytes, disk: total });
-    }
-    onDisk.delete(entry.id);
-  }
-  for (const [id, files] of onDisk) {
-    issues.push({ kind: 'orphan-file', id, files: files.map(f => f.file) });
-  }
-  return { ok: issues.length === 0, entries: index.entries.length, issues };
 }
 
 
@@ -524,7 +326,8 @@ export function createDiary(dataDir, { id, text, mood = '', at = new Date().toIS
   // 共用一个 id 与一个索引条目（用户 2026-11-08 明确：逻辑一篇，物理可多段）。
   const chunks = splitTextByBytes(text);
   if (chunks.length === 0) return { ok: false, reason: 'empty-text', detail: '日记正文不能为空' };
-  const files = chunks.map((_, i) => `${day}-${diaryId}${i === 0 ? '' : `-p${i + 1}`}.md`);
+  // 与 diaryBodyPath 保持一致：正文在 <YYYY-MM>/ 下，索引也必须记带前缀的相对路径。
+  const files = chunks.map((_, i) => `${day.slice(0, 7)}/${day}-${diaryId}${i === 0 ? '' : `-p${i + 1}`}.md`);
   // 先落计划再动正文：中途被杀掉时，recoverJournal 能认出"这是半篇"并清掉。
   const plan = { pid: newPlanId(diaryId), op: 'create', id: diaryId, day, files, nextRevision: 0 };
   try { plan.dir = writePlan(dataDir, plan); } catch (error) {
@@ -605,7 +408,7 @@ export function reviseDiary(dataDir, { reviseOf, text, mood = '', at = new Date(
 
   const next = (Number.isInteger(entry.revision) ? entry.revision : 0) + 1;
   const iso = toIso(at) ?? new Date().toISOString();
-  const newFiles = chunks.map((_, i) => `${entry.day}-${entry.id}${i === 0 ? '' : `-p${i + 1}`}.md`);
+  const newFiles = chunks.map((_, i) => `${String(entry.day).slice(0, 7)}/${entry.day}-${entry.id}${i === 0 ? '' : `-p${i + 1}`}.md`);
   // 修订同样先落计划 + 旧正文备份：覆盖到一半被杀掉时可以整篇回滚。
   const plan = {
     pid: newPlanId(entry.id), op: 'revise', id: entry.id, day: entry.day,
@@ -865,13 +668,21 @@ export function readDiary(dataDir, id) {
   // 非法 id（含 `..`、斜杠、超长）在 findDiaryFiles 里就被挡掉。
   const entry = findEntry(readDiaryIndex(dataDir), id) || findDiaryFiles(dataDir, id);
   if (!entry) return { ok: false, reason: DIARY_ID.test(String(id)) ? 'unknown-diary' : 'bad-id' };
+  const readByEntry = target => entryFiles(target)
+    .map(rel => readFileSync(inside(dataDir, DIARY_DIR, rel), 'utf8'))
+    .join('');
   try {
     // 多分片按写入顺序拼接，读出来仍是同一篇正文（一字不差、不插分隔符）。
-    const text = entryFiles(entry)
-      .map(rel => readFileSync(inside(dataDir, DIARY_DIR, rel), 'utf8'))
-      .join('');
-    return { ok: true, entry, text };
+    return { ok: true, entry, text: readByEntry(entry) };
   } catch (error) {
+    // 索引里的路径可能过期：2026-11-28 前的版本把平铺名写进索引，而正文已挪进年月目录。
+    // 这里扫一次盘按真实位置再读；只用真实路径组装返回，不改索引文件本身。
+    const scanned = findDiaryFiles(dataDir, id);
+    if (scanned) {
+      try {
+        return { ok: true, entry: { ...entry, ...scanned }, text: readByEntry(scanned) };
+      } catch { /* 兜底也失败：按原来的错误返回 */ }
+    }
     return { ok: false, reason: 'body-missing', detail: String(error?.message ?? error), entry };
   }
 }

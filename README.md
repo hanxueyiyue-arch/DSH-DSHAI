@@ -1,8 +1,11 @@
-# DSHAI
+# DSHAI 独立版（DSH 插件）
 
 > **第三方、非官方项目 · Alpha 阶段**
 >
-> 仓库：<https://github.com/hanxueyiyue-arch/DSH-DSHAI> · 最新版本：[v0.4.1](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/tag/v0.4.1)
+
+> **独立版**面向 DSH 用户，由 DSH 管理模型配置和调用。
+> 本地模型原型属于开发侧实验，不随本仓库发布。
+> 仓库：<https://github.com/hanxueyiyue-arch/DSH-DSHAI> · 最新版本：[v0.5.0](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/tag/v0.5.0)
 >
 > 这不是 DeepSeek 官方项目，与 DeepSeek / Bilibili 均无隶属或背书关系。
 > 目前处于 Alpha：接口、配置项、数据格式都可能变，已知问题和未完成项在文末列出。
@@ -20,12 +23,68 @@ DSHAI 是跑在 DeepSeek Harness（DSH）上的一组插件：一个会记事、
 
 | 包 | 版本 | 作用 | 运行时依赖 |
 |---|---|---|---|
-| `dsh-dshai-cognition` | 0.4.1 | 认知内核：记忆、倾向、日程、精力、反思、日记 | 无（DSH 提供模型服务） |
+| `dsh-dshai-cognition` | 0.5.0 | 认知内核：记忆、倾向、日程、精力、反思、日记 | 无（DSH 提供模型服务） |
 | `dsh-dshai-bus` | 0.0.12 | 意图总线、用户会话、B 站工具 | 无 |
-| `dsh-dshai-bilibili` | 0.3.16 | B 站只读工具（热门/搜索/视频/字幕/弹幕评论）；可选扫码登录与私信 | `@deepseek-ai/*`（已打包进 Release tgz） |
+| `dsh-dshai-bilibili` | 0.3.16 | B 站只读工具（热门/搜索/视频/字幕/弹幕评论/看视频）；可选扫码登录与私信 | `@deepseek-ai/*`（已打包进 Release tgz）；另需本机 **ffmpeg** + 本地模型（不随包，见下文配置） |
 | `dsh-dshai-budget` | 0.5.2 | 可选的每日金额硬限额；默认不启用 | 无 |
 
 源码在 `packages/`；可安装的 tgz 在 `dist/`（对应 GitHub Release 资产）。回归测试在 `tests/`。
+
+B 站插件的完整功能说明（工具、参数、模型、错误码、安全边界）见 [BILIBILI.md](BILIBILI.md)。
+
+### ffmpeg 与看视频模型（bilibili，需自行下载配置）
+
+`bili.watch` / `bili_watch` 的“看视频”依赖本机 **ffmpeg**（视频/音频解码）和可选的本地模型；这些**都不随 tgz 附带**。不装也能用于字幕、元数据、搜索，不会把没看过的内容说成看过。
+
+#### 1. ffmpeg（必装，否则只能读字幕）
+
+- 需要 `ffmpeg.exe` 和 `ffprobe.exe`；
+- 安装：`winget install Gyan.FFmpeg`，或从 ffmpeg.org 下载后把路径写进 profile；
+- 缺 ffmpeg 时 `bili_watch` 会返回 `FFMPEG_UNAVAILABLE`，并提示安装命令与配置项；不会推进观看进度。
+
+#### 2. 本地模型（可选，按需下载）
+
+| 能力 | 配置项 | 说明 |
+| --- | --- | --- |
+| 语音转写 | `asrModelDir` | sherpa-onnx 模型目录（默认 SenseVoice）；也可用 Whisper 精读 |
+| 画面描述 | `visionMode` / `visionLocalBinDir` / `visionLocalModel` / `visionLocalMmproj` | `local` 时用 llama.cpp + GGUF；也可用 `openai` 接任意 OpenAI 兼容视觉接口 |
+| 说话人分离 | `asrModelDir` 下的 `diarization/` | 缺了就跳过分离，不阻塞转写 |
+| 情绪/环境声 | `emotionModelDir` / 事件模型目录 | 缺哪个只降级对应能力 |
+
+模型只给路径，不强制某一个文件；但引擎格式要匹配（SenseVoice/Whisper、llama.cpp/OpenAI 兼容）。缺失时返回 `ASR_MODEL_MISSING`、`VISION_NOT_CONFIGURED` 等明确原因。
+
+#### 3. 如何接入 DSHAI
+
+装好 tgz 后，在你的 profile（通常是 `cordis.patch.yml`）里给 `bilibili` 加配置，重启 DSH 即生效：
+
+```yaml
+- id: bilibili
+  config:
+    # 必装：ffmpeg 解码器
+    ffmpegPath: D:/tools/ffmpeg/bin/ffmpeg.exe
+    ffprobePath: D:/tools/ffmpeg/bin/ffprobe.exe
+
+    # 可选：本地语音模型（sherpa-onnx / SenseVoice）
+    asrModelDir: D:/models/asr/sense-voice
+
+    # 可选：本地视觉模型（llama.cpp）
+    visionMode: local
+    visionLocalBinDir: D:/models/llama
+    visionLocalModel: D:/models/vlm/qwen25vl-3b-q4km.gguf
+    visionLocalMmproj: D:/models/vlm/qwen25vl-mmproj-q8.gguf
+
+    # 或者：任意 OpenAI 兼容视觉接口
+    # visionMode: openai
+    # visionBaseUrl: http://127.0.0.1:11434/v1
+    # visionModel: qwen2.5-vl
+
+    # 可选：缓存目录（视频/音频/帧）
+    cacheDir: D:/data/dshai/media
+```
+
+接入后她会拿到两个工具：宿主侧 `bili_watch`（下划线），总线侧 `bili.watch`（给认知内核）。看视频时默认读 3 分钟，用 `nextFrom` 续读；`page` 指定分 P；`textOnly: true` 只取字幕全文。
+
+> **给 AI 的一句话**：请帮我在这台电脑上把 DSHAI 的 B 站看视频配好——检查并安装 ffmpeg/ffprobe，找到或向我确认本地 ASR/视觉模型目录，备份后修改我的 DSH profile（`cordis.patch.yml`）里 `bilibili` 的 `ffmpegPath`、`ffprobePath`、`asrModelDir`、`visionMode` 等配置，改完告诉我怎么重启、用 `bili_media_status` 和 `bili_watch` 验证；缺模型时先列出需要下载的模型和官方下载方式，不要编造链接。
 
 ## 测试怎么跑
 
@@ -48,21 +107,21 @@ Get-ChildItem tests -Filter *.test.mjs | ForEach-Object { node $_.FullName }
 从 [Releases](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases) 下载四个 `.tgz`（版本要和下面一致，对不上会装错分支），然后：
 
 ```powershell
-dsh plugin --profile <profile> add file:D:\path\to\dsh-dshai-cognition-0.4.1.tgz
+dsh plugin --profile <profile> add file:D:\path\to\dsh-dshai-cognition-0.5.0.tgz
 dsh plugin --profile <profile> add file:D:\path\to\dsh-dshai-bus-0.0.12.tgz
 dsh plugin --profile <profile> add file:D:\path\to\dsh-dshai-bilibili-0.3.16.tgz
 # 可选
 dsh plugin --profile <profile> add file:D:\path\to\dsh-dshai-budget-0.5.2.tgz
 ```
 
-当前版本（v0.4.1）的直链：
+当前版本（v0.5.0）的直链：
 
 | 包 | 下载地址 |
 |---|---|
-| cognition 0.4.1 | [dsh-dshai-cognition-0.4.1.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.4.1/dsh-dshai-cognition-0.4.1.tgz) |
-| bilibili 0.3.16 | [dsh-dshai-bilibili-0.3.16.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.4.1/dsh-dshai-bilibili-0.3.16.tgz) |
-| bus 0.0.12 | [dsh-dshai-bus-0.0.12.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.4.1/dsh-dshai-bus-0.0.12.tgz) |
-| budget 0.5.2 | [dsh-dshai-budget-0.5.2.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.4.1/dsh-dshai-budget-0.5.2.tgz) |
+| cognition 0.5.0 | [dsh-dshai-cognition-0.5.0.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.5.0/dsh-dshai-cognition-0.5.0.tgz) |
+| bilibili 0.3.16 | [dsh-dshai-bilibili-0.3.16.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.5.0/dsh-dshai-bilibili-0.3.16.tgz) |
+| bus 0.0.12 | [dsh-dshai-bus-0.0.12.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.5.0/dsh-dshai-bus-0.0.12.tgz) |
+| budget 0.5.2 | [dsh-dshai-budget-0.5.2.tgz](https://github.com/hanxueyiyue-arch/DSH-DSHAI/releases/download/v0.5.0/dsh-dshai-budget-0.5.2.tgz) |
 
 > **bilibili 必须用 tgz 安装。** 它运行时需要 `@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery` 等包，这些包在 npm 上没有匹配版本，已通过 `bundledDependencies` 打进 tgz 的 `node_modules`。从 git 目录直接安装不会带依赖。
 
@@ -126,7 +185,7 @@ dsh-dshai/bus/              总线诊断
 dsh-dshai/budget/            预算配置、账本、储蓄
 ```
 
-迁移：把旧数据目录复制到新机器，在 profile 里把 `stateRoot`（**顶层配置项，不在 `cognition:` 下面**）指过去即可；B 站登录凭证只存在运行期内存，重启后需要重新扫码。
+升级时沿用原 profile 的 `stateRoot`。Cognition 0.5.0 首次打开旧数据目录时会备份旧记忆，把记忆和可核实的原话引用导入 B；迁移遇到错误时继续读写旧库，并记录失败原因。跨机器迁移先复制旧数据目录，再在插件配置顶层指定 `stateRoot`。B 站登录凭证只存在运行期内存，重启后需要重新扫码。
 
 ## 构建发布包
 
@@ -136,7 +195,29 @@ dsh-dshai/budget/            预算配置、账本、储蓄
 npm pack
 ```
 
-bilibili 的 `package.json` 里已声明 `dependencies` + `bundledDependencies`，`npm pack` 会把依赖一并打进 tgz（约 525 KB）。把产物放到 `dist/` 并上传到 GitHub Release。
+bilibili 的 `package.json` 里已声明 `dependencies` + `bundledDependencies`，`npm pack` 会把依赖一并打进 tgz（约 9.6 MB，含 sherpa 原生库；模型仍不包含）。把产物放到 `dist/` 并上传到 GitHub Release。
+
+## 本次更新（V0.5.0 · 2026-12-08）
+
+- **B 记忆库**：长期记忆、原始经历、工作进度分库管理；`memory.json` 首次升级会先备份，再按旧编号导入；导入失败自动回退旧库。
+- **主动做事**：接入本地 A 引擎语义，模型可选择“做 / 休息 / N 分钟后再看”；预约到点只醒一次，重启不重复派发。
+- **独立版模型**：只使用 DSH 配置的宿主模型，不再包含本地 1.7B / Ollama 的运行参数。
+- **设置页**：概览显示版本、当前记忆后端、迁移状态和主动状态；记忆页读取当前使用的库；B 站设置页移除失效入口。设置 → DSHAI 设置 → 记忆 里可点「迁移并切换到 B 库」，会先备份再迁移，失败继续用旧库。
+- **B 站看视频（bili.watch / bili_watch）**：本地转写 + 镜头切点取帧 + 可选画面描述；支持分 P、`page` 指定、`nextFrom` 续读、字幕全文（`textOnly`）、多窗口连看。缺 ffmpeg / 模型时明确返回原因，不推进进度、不假装看过。
+- **看视频记忆**：观看回执的 `nextFrom` 写入 B 工作记忆（“看到 mm:ss”）；工具结果经 `memoryBridge.observe()` 落 B，最近观察直接进入她的模型输入，避免“看完就忘”。
+
+升级提示：要启用 B 记忆，请显式配置：
+
+```yaml
+- id: cognition
+  config:
+    bMemory:
+      enabled: true
+      sole: true
+      focusWriter: b
+```
+
+不配置 `bMemory` 则继续使用旧库；主动行为、预算、外发仍各自独立开关。
 
 ## 本次更新（2026-11-26）
 

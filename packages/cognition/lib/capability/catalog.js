@@ -12,7 +12,10 @@ export function buildCatalog(tools = []) {
     const selfService = raw.selfService === true;
     items.push({
       tool,
-      domain: tool.split('.')[0] || 'other',
+      domain: (() => {
+        const prefix = tool.includes('.') ? tool.split('.')[0] : (tool.startsWith('bili_') ? 'bilibili' : tool);
+        return prefix === 'bili' ? 'bilibili' : (prefix || 'other');
+      })(),
       readOnly,
       selfService,
       cost: typeof raw.cost === 'string' ? raw.cost : 'free',

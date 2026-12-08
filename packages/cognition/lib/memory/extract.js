@@ -29,19 +29,28 @@ const stripSpace = value => String(value ?? '').replace(/\s+/g, '').trim();
 function validateCandidate(candidate, batch) {
   const content = String(candidate?.content ?? '');
   const title = String(candidate?.title ?? '');
+  const quoteFrom = candidate?.quoteFrom === 'self' ? 'self' : 'user';
   const quote = stripSpace(candidate?.quote);
+  const kind = String(candidate?.kind ?? '');
+  // 2026-11-30（P1 自我认知升格）：她说的话可以成为"她的认知"的证据，但不能成为"事实"。
+  // 否则"我觉得他对内共生感兴趣"会被写成关于用户的事实，语义直接反转。
+  if (quoteFrom === 'self' && kind === 'fact') {
+    return { ok: false, reason: 'self-quote-needs-inference', quote, quoteFrom };
+  }
   // 没给引文时不做否定检查，但仍记一个标记，便于观察模型是否遵守新契约。
-  if (!quote) return { ok: true, quote: '', noQuote: true };
-  const pool = batch.map(item => stripSpace(item?.userText)).filter(Boolean);
+  if (!quote) return { ok: true, quote: '', noQuote: true, quoteFrom };
+  const pool = batch
+    .map(item => stripSpace(quoteFrom === 'self' ? item?.selfText : item?.userText))
+    .filter(Boolean);
   if (!pool.some(text => text.includes(quote))) {
-    return { ok: false, reason: 'quote-not-in-source', quote };
+    return { ok: false, reason: 'quote-not-in-source', quote, quoteFrom };
   }
   const quoteNegated = NEGATION_CUES.test(quote);
   const contentNegated = NEGATION_CUES.test(`${title} ${content}`);
   if (quoteNegated && !contentNegated) {
-    return { ok: false, reason: 'negation-dropped', quote };
+    return { ok: false, reason: 'negation-dropped', quote, quoteFrom };
   }
-  return { ok: true, quote };
+  return { ok: true, quote, quoteFrom };
 }
 
 export function createExtractor({
@@ -53,6 +62,7 @@ export function createExtractor({
   batchSize = EXTRACT_BATCH_SIZE,
   capacity = 5000,
   timeZone = '',
+  canRun = () => true,
   logger = console
 } = {}) {
   if (typeof extractTurn !== 'function') throw new Error('createExtractor: 缺少 extractTurn');
@@ -61,10 +71,11 @@ export function createExtractor({
   const pending = [];
   let timer = null;
   let running = false;
+  let active = null;
   let disposed = false;
 
   function schedule(ms = delayMs) {
-    if (disposed || timer) return;
+    if (disposed || timer || !canRun()) return;
     timer = setTimeout(() => {
       timer = null;
       flush().catch(error => logger?.warn?.('[cognition] 记忆抽取失败', { error: error?.message }));
@@ -73,7 +84,10 @@ export function createExtractor({
   }
 
   function enqueue(episode) {
-    if (disposed || !episode || episode.kind !== 'turn' || episode.extractedAt) return;
+    // turn=正常对话；decision 里带 userText 的（她选择沉默/先去搜）也要抽——
+    // 否则"用户说了什么"会因为她没开口而整段丢失。
+    const isEvidence = episode && (episode.kind === 'turn' || (episode.kind === 'decision' && String(episode.userText ?? '').trim() !== ''));
+    if (disposed || !isEvidence || episode.extractedAt) return;
     if (!pending.some(item => item.id === episode.id)) pending.push(episode);
     schedule();
   }
@@ -82,7 +96,7 @@ export function createExtractor({
   function catchUp(limit = 50) {
     const list = Array.isArray(store.memory?.episodes) ? store.memory.episodes : [];
     const missed = list
-      .filter(item => item.kind === 'turn' && !item.extractedAt)
+      .filter(item => (item.kind === 'turn' || (item.kind === 'decision' && String(item.userText ?? '').trim() !== '')) && !item.extractedAt)
       .sort((a, b) => (Number(a?.at) || 0) - (Number(b?.at) || 0))
       .slice(0, Math.max(0, limit));
     for (const episode of missed) {
@@ -94,7 +108,8 @@ export function createExtractor({
 
   function retryFailed(limit = Number.POSITIVE_INFINITY) {
     for (const episode of Array.isArray(store.memory?.episodes) ? store.memory.episodes : []) {
-      if (episode.kind !== 'turn' || episode.extractedAt) continue;
+      const okKind = episode.kind === 'turn' || (episode.kind === 'decision' && String(episode.userText ?? '').trim() !== '');
+      if (!okKind || episode.extractedAt) continue;
       if (!pending.some(item => item.id === episode.id)) pending.push(episode);
       if (pending.length >= limit) break;
     }
@@ -115,13 +130,15 @@ export function createExtractor({
   }
 
   async function flush() {
-    if (running || disposed) return { extracted: 0, failed: 0 };
+    if (running || disposed || !canRun()) return { extracted: 0, failed: 0 };
     running = true;
+    const settled = Promise.withResolvers();
+    active = settled.promise;
     try {
       let processed = 0;
       let extracted = 0;
       let failed = 0;
-      while (pending.length > 0 && processed < batchSize) {
+      while (pending.length > 0 && processed < batchSize && canRun()) {
         const batch = pending.splice(0, Math.min(batchSize - processed, pending.length));
         let candidates;
         try {
@@ -159,6 +176,7 @@ export function createExtractor({
         const list = candidates.slice(0, 3);
         const now = clock();
         let created = 0;
+        let selfCreated = 0;
         const rejected = [];
         const noQuote = [];
         for (const candidate of list) {
@@ -171,30 +189,49 @@ export function createExtractor({
             continue;
           }
           if (checked.noQuote) noQuote.push(String(candidate?.title ?? '').slice(0, 40));
-          const kind = EXTRACT_KINDS.includes(candidate?.kind) ? candidate.kind : 'fact';
+          const isSelf = checked.quoteFrom === 'self';
+          // 每批最多一条自我认知：她在对话里说出的新理解不该刷屏。
+          if (isSelf && selfCreated >= 1) {
+            rejected.push({
+              reason: 'self-quote-limit',
+              title: String(candidate?.title ?? '').slice(0, 40)
+            });
+            continue;
+          }
+          // 自我认知只能是推断，且重要性、置信度都要压住——它还没有外部印证。
+          const rawKind = EXTRACT_KINDS.includes(candidate?.kind) ? candidate.kind : 'fact';
+          const kind = isSelf ? 'inference' : rawKind;
+          const rawConfidence = Math.min(1, Math.max(0, Number(candidate?.confidence) || 0.6));
+          const rawImportance = Number(candidate?.importance) || 3;
           const first = batch[0];
           const result = addMemory(
             store.memory,
             {
               kind,
-              layer: candidate?.layer === 'preference' ? 'preference' : 'episodic',
+              // 2026-11-29：约定与偏好改为她自己维护（owner.* 工具），抽取一律进 episodic。
+              layer: 'episodic',
               title: String(candidate?.title ?? '').slice(0, 120),
               content: String(candidate?.content ?? '').slice(0, 2000),
               tags: Array.isArray(candidate?.tags) ? candidate.tags : ['抽取'],
-              importance: Number(candidate?.importance) || 3,
-              confidence: Math.min(1, Math.max(0, Number(candidate?.confidence) || 0.6)),
+              importance: isSelf ? Math.min(3, rawImportance) : rawImportance,
+              confidence: isSelf ? Math.min(0.5, rawConfidence) : rawConfidence,
+              ...(isSelf ? { subject: 'self' } : {}),
               source: {
                 level: 'model-extraction',
                 channel: 'model',
                 messageId: first?.eventIds?.[0] ?? first?.id ?? null,
                 episodeId: first?.id ?? null,
-                ...(checked.quote ? { quote: checked.quote.slice(0, 200) } : {})
+                ...(checked.quote ? { quote: checked.quote.slice(0, 200) } : {}),
+                ...(isSelf ? { selfOriginated: true } : {})
               },
               occurredAt: first?.at ?? now
             },
             { now, capacity, timeZone }
           );
-          if (result.ok) created += 1;
+          if (result.ok) {
+            created += 1;
+            if (isSelf) selfCreated += 1;
+          }
         }
         if (rejected.length > 0) {
           await store.appendActivity({
@@ -237,6 +274,8 @@ export function createExtractor({
       return { extracted, failed, processed };
     } finally {
       running = false;
+      active = null;
+      settled.resolve();
       if (pending.length > 0 && !timer) schedule(delayMs);
     }
   }
@@ -248,5 +287,5 @@ export function createExtractor({
     pending.length = 0;
   }
 
-  return { enqueue, catchUp, retryFailed, flush, dispose, pendingCount: () => pending.length };
+  return { enqueue, catchUp, retryFailed, flush, dispose, idle: () => active, pendingCount: () => pending.length };
 }

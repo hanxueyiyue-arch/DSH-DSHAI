@@ -508,7 +508,8 @@ export function recallP4(rows, query, {
   for (const item of ordered) {
     if (items.length >= effectiveLimit) break;
     const size = billedSize(item);
-    if (items.length > 0 && used + size > maxChars) break;
+    // 2026-12-01：首条也受预算约束——预算不足以放下第一条时不注入，宁缺勿超。
+    if (used + size > maxChars) break;
     items.push(item);
     used += size;
     for (const topic of tokensOf(byId.get(item.id))) topicHits[topic] = (topicHits[topic] || 0) + 1;

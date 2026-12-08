@@ -209,6 +209,7 @@ export function createOwnerSession({
           const attempts = (rejectedAttempts.get(id) ?? 0) + 1;
           rejectedAttempts.set(id, attempts);
           state.lastRejected = { at: clock(), id, error: ingested.error ?? 'ingest-rejected', attempts };
+          diag({ step: 'ingest-rejected', id, error: ingested.error ?? 'ingest-rejected', attempts });
           // 队列满/暂存失败属于可恢复：不记 seen，下一轮重试。
           // 连续多次仍被拒，才当作永久失败，避免每一轮都重投同一条。
           if (attempts >= MAX_REJECTED_ATTEMPTS) {
@@ -229,12 +230,14 @@ export function createOwnerSession({
         state.lastError = failure;
         state.errors.push({ at: clock(), ...failure });
         state.errors = state.errors.slice(-20);
+        diag({ step: 'ingest-failed', id, code: failure.code, message: String(failure.message ?? '').slice(0, 160) });
         continue;
       }
       seen.add(id);
       state.accepted += 1;
       fresh += 1;
     }
+    diag({ step: 'ingest-summary', candidates: candidates.length, fresh, accepted: state.accepted ?? 0, rejected: state.rejected ?? 0, errors: (state.errors ?? []).length });
     if (fresh > 0) {
       const service = getService();
       if (service) await service.idle();
@@ -252,7 +255,7 @@ export function createOwnerSession({
     polling = true;
     try {
       const extra = typeof readIntent === 'function' ? (readIntent() ?? {}) : {};
-      const receive = await bili.socialReceive({ actor: { kind: 'user', authenticated: true }, size, ...extra });
+      const receive = await bili.socialReceive({ actor: { kind: 'autonomy' }, size, ...extra });
       const messages = toMessages(receive);
       const fresh = messages.filter(message => {
         const id = idOf(message);
@@ -260,6 +263,8 @@ export function createOwnerSession({
       });
       state.polls += 1;
       state.received += messages.length;
+      // 2026-11-30：每轮结果留痕，否则"她收不到消息"查不出来。
+      diag({ step: 'poll-result', received: messages.length, fresh: fresh.length, polls: state.polls });
       state.newReceived = Number(state.newReceived || 0) + fresh.length;
       state.lastPollAt = clock();
       if (fresh.length > 0) markActivity();
@@ -307,7 +312,7 @@ export function createOwnerSession({
       }
       try {
         const sendExtra = typeof sendIntent === 'function' ? (sendIntent({ text, replyTo: intent.replyTo ?? null }) ?? {}) : {};
-        const result = await bili.socialSend({ actor: { kind: 'user', authenticated: true }, text, ...sendExtra });
+        const result = await bili.socialSend({ actor: { kind: 'autonomy' }, text, ...sendExtra });
         if (result?.ok === false) return { ok: false, error: result.error ?? { code: 'send-failed', message: 'B 站发送失败' } };
         state.replies += 1;
         markActivity();

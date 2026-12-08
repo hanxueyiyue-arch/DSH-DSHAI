@@ -11,6 +11,8 @@ export const DEFAULT_MAINTENANCE = Object.freeze({
   archiveRatio: 0.85,
   maxAgeDays: 180,
   supersededGraceDays: 30,
+  // 沉默记录每条独立、量又大（一天十几条），7 天后归档，避免长期占用容量。
+  silenceMaxAgeDays: 7,
   maxProposals: 10
 });
 
@@ -81,6 +83,13 @@ export function planMaintenance(
     if (archived.has(row.id) || !row.supersededBy) continue;
     const at = Number(row.supersededAt ?? row.updatedAt ?? row.createdAt);
     if (Number.isFinite(at) && now - at > conf.supersededGraceDays * DAY_MS) add(row, 'superseded-expired');
+  }
+
+  // 3b. 沉默记录：超过 7 天归档（不删除、可查）
+  for (const row of rows) {
+    if (archived.has(row.id) || protectedIds.has(row.id)) continue;
+    if (row?.source?.level !== 'silence') continue;
+    if (ageDaysOf(row, now) > (conf.silenceMaxAgeDays ?? 7)) add(row, 'silence-aged');
   }
 
   // 4. 过老、低价值的痕迹

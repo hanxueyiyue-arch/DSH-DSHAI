@@ -1,0 +1,88 @@
+{
+  "schema": 1,
+  "domain": "bili",
+  "count": 4,
+  "tools": [
+    {
+      "tool": "bili.audience",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "看视频“是什么 + 观众在说什么”：元数据（标题/简介/UP/统计）+ 最多 5 条评论 + 弹幕统计与样本；只读。",
+      "args": {
+        "bvid": "BV 号",
+        "cid": "分 P 的 cid；省略取视频首页",
+        "aid": "av 号；省略取视频首页",
+        "commentLimit": "评论条数 1-5，默认 5",
+        "danmakuLimit": "最多解析弹幕条数 1-50000，默认 2000"
+      }
+    },
+    {
+      "tool": "bili.browse",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "只读公开热门视频（经 bilibili 插件；未登录或无授权时拒绝，不匿名兜底）",
+      "args": {
+        "max": "[1, 5]"
+      }
+    },
+    {
+      "tool": "bili.discover",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "发现 B 站视频：mode=hot 看热门（最多 5 条），mode=search 按关键词搜（最多 5 条，带挡下原因）；只读，不下载、不播放。",
+      "args": {
+        "mode": "hot（默认）或 search",
+        "keyword": "search 模式必填，最多 80 字",
+        "limit": "返回条数 1-5，默认 3",
+        "order": "search 排序：totalrank（默认）/ click / pubdate"
+      }
+    },
+    {
+      "tool": "bili.watch",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "bili",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "真正看/听视频：字幕覆盖率够用字幕，否则本地转写；画面取帧描述；默认读 3 分钟，可续读。textOnly=true 时只读字幕全文（from/to/maxChars/full）。只读。",
+      "args": {
+        "bvid": "BV 号",
+        "from": "起始秒；省略时接着上次读到的位置",
+        "to": "textOnly 时的字幕结束秒；省略到结尾",
+        "seconds": "本段读多久（秒），60-600，默认 180",
+        "textOnly": "只读字幕全文，不取画面/音频",
+        "full": "textOnly 时返回全部字幕正文",
+        "maxChars": "textOnly 正文字数上限 500-12000，默认 4000",
+        "cid": "textOnly 的分 P cid；省略取首页",
+        "frames": "是否抽关键帧描述画面（默认 true）",
+        "autoNextPage": "自动跨 P：当前 P 读完继续下一 P（最多 3 个，默认关）",
+        "diarize": "做说话人分离（需配置模型）",
+        "asrEngine": "sensevoice（默认）/ whisper",
+        "emotionModel": "sensevoice（默认）/ emotion2vec",
+        "readText": "读字模式：1080p + 文字优先提示词",
+        "quality": "auto / 360 / 480 / 720 / 1080"
+      }
+    }
+  ]
+}

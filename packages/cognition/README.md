@@ -5,7 +5,7 @@ DSHAI 的“认知内核”：一个自我、一个状态根、一个事件入�
 `docs/cognition/ARCHITECTURE.md`）。
 
 **当前状态：0.3.0（记忆连续性 P0–P3）；S3.10 习惯快路径 + 日期解析；S5 预演 + P3/P6 + A1 只读浏览已做（见 `docs/acceptance/`）。S2 的入口/状态根/只读 API 可用；最小循环（默认关闭）
-能走“记安排 → 到点追问 → 回执落账 → 被更正后改口”。模型可参与措辞（bundle patch 默认开启，见 cordis.patch.yml；代码层未配置时兜底关闭）；
+能走“记安排 → 到点追问 → 回执落账 → 被更正后改口”。模型可参与措辞（默认关闭）；
 send/invoke/wake 都通过总线适配器执行并回填 `tool-result`，内核本身没有定时器。
 记忆会按强度变糊，维护事件会把低价值痕迹移入可恢复的归档；主动关心的阈值会随结果
 缓慢移动；同一情境反复成功后，到点追问不再调用审议；最近几轮对话与她的原话会进入
@@ -16,20 +16,92 @@ send/invoke/wake 都通过总线适配器执行并回填 `tool-result`，内核�
 
 ```text
 <stateRoot>/
-  self.json        # 身份、宪法、特质、习惯、结果环形日志
-  memory.json      # 活跃记忆、日记索引、活动尾部、事件去重环
-  behavior.json    # 精力/心情、兴趣、作息
-  experience/      # 经历 jsonl（按月）
-  diary/           # 日记正文，一文件一篇
-  archive/         # 归档记忆 jsonl（可恢复）
-  activity/        # 操作流水 jsonl（按月）
-  trace/           # 循环阶段摘要 jsonl（按 eventId 定位，不含记忆正文）
-  run.lock         # pid + 启动时间 + 实例 token
+  self.json          # 身份、宪法、特质、习惯、结果环形日志
+  memory.json        # 活跃记忆、日记索引、活动尾部、事件去重环
+  behavior.json      # 精力/心情、兴趣、作息
+  experience/        # 事件台账 jsonl（月目录 + 日文件，含入站/出站/工具）
+  trace/             # 循环阶段摘要 jsonl（月目录 + 日文件）
+  activity/          # 操作流水 jsonl（月目录 + 日文件）
+  documents/diary/   # 日记正文（<YYYY-MM>/<YYYY-MM-DD>-<id>.md）
+  catalog/           # tool-usage.json（使用统计）+ last-tools.json（工具名比对）
+  events/            # 事件收发日志（崩溃恢复用，按 4 MB 滚动）
+  associations/      # 记忆关联图
+  personality/       # 人格修订与休眠倾向
+  schedule/          # 闹钟
+  archive/           # 归档记忆 jsonl（可恢复）
+  run.lock           # pid + 启动时间 + 实例 token
 ```
+
+**台账按「月目录 + 日文件」存放**，单日超过 5 MB 自动开 `-2` 分片；
+旧布局 `experience/<YYYY-MM>.jsonl` 仍可被读取（迁移后留在 `<dir>/legacy/`）。
+
+`experience/` 记什么：
+
+| 事件类型 | direction | 含义 |
+| --- | --- | --- |
+| `owner-message` | in | 用户说的话（原话） |
+| `tick` / `self-turn` | in | 定时触发 / 她自己开一轮 |
+| `tool-result` | in | 工具回执 |
+| `speech-out` | out | 她说出口的话（原话 + 精确时刻） |
+| `tool-call` | out | 她调用了哪个工具、带什么参数 |
+| `speech-blocked` | out | 她决定沉默（含原因） |
+| `tool-added` / `tool-removed` / `tool-renamed` | in | 工具目录变化，保证台账自解释 |
+
+落盘时剔除 `budget`（预算账本在 budget 插件）与 `payload.capabilities`
+（工具目录在 `catalog/current.json`）：两者都没有磁盘读出方，
+留着只会让每条事件多背几 KB。
 
 宿主应显式传 `stateRoot`。未传时使用 `~/.dsh/dsh-dshai/cognition`；
 测试传临时目录。新内核不读、不删 `dsh-dshai/brainmem` 与
 `dsh-dshai/autonomy`。
+
+## 从旧版本升级（数据布局变更）
+
+Cognition 0.5.0 接管记忆时沿用已有的 `stateRoot`。首次启动会备份旧
+`memory.json`，把旧记忆、能重新关联的经历与工作进度导入 B。
+没有可核实原文的记录仍可作为旧记忆查询。升级异常时继续使用原来的
+记忆、历史和工作进度，下次启动可以再次尝试迁移。B 的默认文件为
+`memory-b.sqlite` 和 `working-b.sqlite`，均位于该状态根。
+
+0.4.2 起台账改为「月目录 + 日文件」。旧版用户必须迁移一次，否则新版读不到旧数据。
+
+**顺序（脚本会自己检查）：**
+
+1. 升级插件到 0.4.2 以上
+2. **完全退出 DSH**（脚本检测 `run.lock`，进程活着会拒绝执行）
+3. 运行升级脚本（先预览，再 `--apply`）
+4. 重新启动 DSH
+
+```bash
+# 预览（默认不写盘）
+node node_modules/dsh-dshai-cognition/scripts/upgrade-data.mjs
+
+# 执行
+node node_modules/dsh-dshai-cognition/scripts/upgrade-data.mjs --apply
+```
+
+Windows 用户可直接双击 `scripts/upgrade-data.cmd`（带预览与二次确认）。
+
+脚本会：备份 → 拆分旧月文件（逐行 SHA256 校验）→ 日记进月目录 →
+使用统计搬到 `catalog/` → 回填历史对话 → 报告新布局。
+旧文件移到 `<dir>/legacy/` 留档，**不删除**；重复执行幂等。
+
+## 工具总目录（catalog/）
+
+`catalog/current.json` 是**从代码生成**的工具清单（24 个：总线层 15、DSH 层 9），
+按域切分到 `catalog/<domain>/index.json`。
+
+```bash
+node packages/cognition/scripts/build-catalog.mjs          # 生成
+node packages/cognition/scripts/build-catalog.mjs --check   # 校验是否漂移
+```
+
+改了任何工具的名字/描述/参数，都要重跑生成；`tests/catalog-consistency.test.mjs`
+会在漂移时报错。`current.json` 里每个工具带 `layer` 与 `callableBy`：
+`layer: bus` 是认知内核能调的，`layer: dsh` 是宿主模型的工具（她调不到）。
+
+她可以用 `tools.list` 通读目录（`domain` / `tool` / `detail` 三个可选参数），
+返回时会把 `catalog/tool-usage.json` 里的使用次数拼进来——**展示层合并，存储层分开**。
 
 ## 服务 API（S2 + S3.5）
 
@@ -56,7 +128,7 @@ send/invoke/wake 都通过总线适配器执行并回填 `tool-result`，内核�
 （`precision:'day'`），提醒固定在当天 20:00 本地时间；无年份取下一个未过日期，
 非法日期不写日期。问句（如“之前说的体检怎么样了？”）不会被记成新事实。
 
-### 模型决策（bundle patch 默认开启）
+### 模型决策（默认关闭）
 
 传入 `model` 时，`decide` 改为“模型优先、确定性兜底”：模型输出必须是
 `{action, text, reason, confidence, memoryIds}`，只能引用本次召回里的 id；非法输出、
@@ -84,7 +156,7 @@ apply(ctx, { stateRoot, cognition: { loop: true, model: { enabled: true } } }, {
 依据，不是发送门槛——几点发、发几条由她结合经历决定。
 
 tick 默认只在有到期安排时询问模型；如果总线在 tick 里带 `payload.allowBrowse: true`，
-`allowedActions` 会多出 `invoke`，`capabilities` 里出现只读的 `bilibili.browse`。
+`allowedActions` 会多出 `invoke`，`capabilities` 里出现只读的 `bili.browse`。
 模型可以决定“去看看”，也可以选择 silence。invoke 的回执写成一条 `observation` 记忆
 （不写 action），失败才写 action 记录。记录见
 `docs/acceptance/A1-readonly-browse-2026-11-17.md`。
@@ -106,22 +178,17 @@ tick 默认只在有到期安排时询问模型；如果总线在 tick 里带 `p
 
 ### 预算闸门
 
-`lib/decide/budget-gate.js` 在每次付费模型调用外面套一层「预留 → 调用 → 结算」。闸门对预算服务分三态：
+`lib/decide/budget-gate.js` 在每次付费模型调用外面套一层「预留 → 调用 → 结算」：
 
-| 状态 | 判定 | 行为 |
-|---|---|---|
-| 没装 / 用户主动禁用 | `ctx.get('budget')` 返回 `null` 或 `undefined` | 整体透传，照常调用（预算不是强制依赖） |
-| 已注册但服务异常 | 取服务抛错，或返回对象缺 `reserve`/`settle` | **拒绝付费调用**，抛 `BUDGET_BLOCKED`，决策层回落确定性策略并记 `decision-fallback` |
-| 正常 | 接口齐全 | 预留 → 调用 → 结算 |
-
-- 第二种是刻意做成 fail-closed 的：把"预算服务坏了"当成"没有预算"，等于静默放行付费请求。
-- 估算输入 token 由闸门自己推进：按调用类型记住上次实耗，下次取 `ceil(上次 × 1.2)`；首次无历史用保守常量 24,000。
-- 预留失败（额度不足 / 未配置 / 账本损坏）同样不执行付费调用，抛 `BUDGET_BLOCKED`。
-- 结算只认真实 usage；拿不到 usage 时**不结算也不释放**，预留保持 pending 交给 Budget 的 TTL / 对账，绝不按 0 记账。
+- 宿主装了 `dsh-dshai-budget` 插件时，通过 `ctx.get('budget')` 取服务；
+  没有时整体透传，行为与未接入前一致。
+- 估算输入 token 由闸门自己推进：按调用类型记住上次实耗，下次取 `ceil(上次 × 1.2)`；
+  首次无历史用保守常量 24,000。
+- 预留失败（额度不足 / 未配置 / 账本损坏）不执行付费调用，抛 `BUDGET_BLOCKED`，
+  决策层回落确定性策略并记 `decision-fallback`。
+- 结算只认真实 usage；拿不到 usage 时释放预留，绝不按 0 记账。
 - 事件入口会给 `owner-message` / `tick` 打上 `budget` 摘要（`{level, remaining, asOf}`），
   `blocked` 时 `decide/model-decide.js` 直接跳过模型。
-- `peek()`（读状态用于打标）比 `wrap()`（包付费调用）宽松：预算读不到时返回 `null`，
-  不让预算故障阻断认知循环本身。
 
 ### 记忆衰减与维护（S3.9）
 
@@ -230,15 +297,20 @@ apply(ctx, {
 
 ## 测试
 
-本包的回归用例统一放在**仓库根 `tests/`**（不在这包自己的目录下），逐个文件跑：
+在 `packages/dsh-dshai-cognition` 下：
 
 ```powershell
-# 在仓库根执行
-Get-ChildItem tests -Filter *.test.mjs | ForEach-Object { node $_.FullName }
+& 'node' `
+  --test --test-isolation=none tests/host/boot.test.mjs tests/host/on-event.test.mjs `
+  tests/host/read-api.test.mjs tests/host/corrupt.test.mjs tests/host/contract.test.mjs `
+  tests/loop/cycle.test.mjs tests/loop/scene.test.mjs tests/loop/model-decide.test.mjs `
+  tests/loop/host-model.test.mjs tests/loop/scene-model.test.mjs tests/loop/presence.test.mjs `
+  tests/loop/bus-adapter.test.mjs tests/loop/learning.test.mjs tests/loop/trace.test.mjs tests/self-state.test.mjs `
+  tests/loop/habits.test.mjs tests/self/habits.test.mjs tests/loop/invoke.test.mjs `
+  tests/loop/browse-edge.test.mjs tests/loop/tool-default.test.mjs `
+  tests/memory/decay.test.mjs tests/memory/maintenance.test.mjs tests/memory/p3.test.mjs `
+  tests/memory/encode-split.test.mjs tests/memory/schedule-date.test.mjs
 ```
-
-Windows 下请勿用 `node --test`：它按目录 spawn 子进程时可能报 EPERM。
-每个文件打印 `PASS` / `FAIL` 行，末行是 `结果：N 通过 / M 失败`。
 
 门禁：`cognition` 存在且 `brainmem`/`autonomy` 不存在；未知事件拒绝；
 `event.id` 幂等；队列满丢最旧；`apply` 无定时器；读 API 可用；旧根不读不改。
@@ -252,7 +324,7 @@ lib/state/            # schema、原子读写、store
 lib/api/              # 事件校验、服务窗口
 lib/ports/            # 事件/意图/model/tool-result 词汇表（无实现）
 lib/loop/             # 最小七阶段循环（decide 可注入，act 只交意图）
-lib/decide/           # 模型决策、宿主 LLM 适配器与预算闸门（bundle patch 默认开启，代码层兜底关闭）
+lib/decide/           # 模型决策、宿主 LLM 适配器与预算闸门（模型默认关闭）
 lib/memory/           # 召回适配、写入校验、规则编码、衰减/归档维护 + 迁移来的 BrainMem 算法
 lib/behavior/         # 迁移来的 Autonomy 非决策代码（未接线，S1 备用）
 lib/cycle/            # 仅剩 closed-loop.js：Autonomy 的视频排序与反馈闭环（未接线，S1 备用）

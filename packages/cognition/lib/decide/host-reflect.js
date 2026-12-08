@@ -14,6 +14,7 @@ const SYSTEM_PROMPT = [
   '4. 区分“曾经一起谈及”和“存在因果/情感/偏好联系”；只是同一次对话里出现，不足以断言两件事语义相关。',
   '5. 最多 3 条 insight；没有形成有证据的稳定理解时输出 {"insights":[]}。',
   '6. title 不超过 40 字，content 不超过 240 字；用第一人称陈述你的理解，不写建议清单。',
+  '6b-1. episodes 里每条带 kind 和 text：turn=和用户的对话、observation=我调用了工具或看了内容、decision=我选择不说话及原因。三种都能作为"我倾向于怎么做"的证据，不要只看对话。',
   '6c. 如果输入里已有 tendencyLabels，能表达同一件事就复用那个 label，不要换个说法造新标签；只有确实不同才新建。',
   '6b. tendencies 是对“我倾向于怎么做”的**描述**，不是建议、不是规则、不是承诺。写法示例：{"label":"被质疑时先查证据","statement":"被质疑时，我倾向于先翻记录再回答","confidence":0.6}。禁止写成“我应该…”“以后要…”。最多 2 条；没有就输出空数组。',
   '6d. 反证：如果这段经历里你的实际表现**和 tendencyLabels 里某条已有倾向不一致**（那条说你被质疑先查证据，这次你却先下结论），可以输出那条倾向并加 "polarity":"counter"，例如 {"label":"被质疑先查证据","polarity":"counter","evidence":["episode-id"],"confidence":0.6}。',

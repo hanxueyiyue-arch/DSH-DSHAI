@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "domain": "tick",
+  "count": 1,
+  "tools": [
+    {
+      "tool": "tick.schedule",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "tick",
+      "readOnly": true,
+      "selfService": false,
+      "cost": "free",
+      "description": "查看自己的 tick 时段表：各段起止、间隔、当前段和下一次 tick 时间。",
+      "args": {}
+    }
+  ]
+}

@@ -120,7 +120,14 @@ export function registerCognitionUi({ ctx, service, logger = console } = {}) {
 
   route('/cognition/api/overview', async (req, res) => {
     if (req.method !== 'GET') return respond(res, 405, { error: '仅允许 GET' });
-    respond(res, 200, { status: await service.status(), identity: await service.identity() });
+    // 偏好与倾向在 status 里算好；面板读的是顶层字段，这里一并提上来（2026-11-28 修）。
+    const status = await service.status();
+    respond(res, 200, {
+      status,
+      identity: await service.identity(),
+      owner: status?.owner ?? null,
+      tendencies: status?.tendencies ?? null
+    });
   });
 
   route('/cognition/api/memories', async (req, res) => {
@@ -133,6 +140,12 @@ export function registerCognitionUi({ ctx, service, logger = console } = {}) {
       layer: url.searchParams.get('layer') || null,
       includeArchived: boolOf(url.searchParams.get('includeArchived'))
     }));
+  });
+
+  route('/cognition/api/memory-backend/b', async (req, res) => {
+    if (req.method !== 'POST') return respond(res, 405, { error: '仅允许 POST' });
+    const result = await service.switchToBMemory();
+    respond(res, result.ok ? 200 : 409, result);
   });
 
   route('/cognition/api/proposals', async (req, res) => {
@@ -197,6 +210,12 @@ export function registerCognitionUi({ ctx, service, logger = console } = {}) {
     }));
   });
 
+  route('/cognition/api/owner-label', async (req, res) => {
+    if (req.method !== 'POST') return respond(res, 405, { error: '仅允许 POST' });
+    const body = await readBody(req);
+    respond(res, 200, await service.setOwnerLabel(body.label));
+  });
+
   route('/cognition/api/persona', async (req, res) => {
     if (req.method !== 'GET') return respond(res, 405, { error: '仅允许 GET' });
     respond(res, 200, await service.persona());
@@ -237,7 +256,9 @@ export function registerCognitionUi({ ctx, service, logger = console } = {}) {
     const body = await readBody(req);
     respond(res, 200, await service.exportData({
       includeActivity: boolOf(body.includeActivity),
-      includeTrace: boolOf(body.includeTrace)
+      includeTrace: boolOf(body.includeTrace),
+      // 默认带上 bilibili / budget / bus；显式传 false 才只备份认知内核
+      includeSiblings: body.includeSiblings === undefined ? true : boolOf(body.includeSiblings)
     }));
   });
 
@@ -250,7 +271,7 @@ export function registerCognitionUi({ ctx, service, logger = console } = {}) {
   route('/cognition/api/import', async (req, res) => {
     if (req.method !== 'POST') return respond(res, 405, { error: '仅允许 POST' });
     const body = await readBody(req);
-    respond(res, 200, await service.importData({ base64: body.base64, mode: body.mode || 'empty-only' }));
+    respond(res, 200, await service.importData({ base64: body.base64, mode: body.mode || 'empty-only', restoreSiblingsRaw: body.restoreSiblingsRaw === true }));
   });
 
   return () => {

@@ -1,3 +1,8 @@
+import { createWriteStream } from 'node:fs';
+import { mkdir, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { updateState, dateKey, clipped } from './storage.js';
 import { cookieHeader } from './vault.js';
 import { signWbi } from './wbi.js';
@@ -16,6 +21,10 @@ export const ALLOWED_PATHS = Object.freeze([
   '/x/v2/reply/reply',
   '/x/v1/dm/list.so',
   '/x/frontend/finger/spi',
+  // 视频内容理解（v0.3.17）：播放地址（DASH 音轨）与关键帧雪碧图。
+  // 两个都是公开只读接口；音轨/图片本体走 downloadMedia 的独立白名单，不在这里。
+  '/x/player/playurl',
+  '/x/player/videoshot',
 ]);
 const PATHS = new Set(ALLOWED_PATHS);
 const WBI_TTL_MS = 10 * 60 * 1000;
@@ -27,6 +36,10 @@ const BROWSER_REFERER = 'https://www.bilibili.com/';
 // B 站风控的常见表现：HTTP 412/429，或 HTTP 200 但 body.code 为下列值之一。
 const RISK_CODES = new Set([-412, -352, -799, -509, -10403]);
 const HOUR_MS = 60 * 60 * 1000;
+
+// 媒体 CDN 白名单：只允许 B 站自家的分发域名（音轨在 upos-*.bilivideo.com，
+// 关键帧雪碧图在 bimp.hdslb.com）。不是白名单内的一律拒绝，且不带 Cookie。
+const MEDIA_HOST = /(^|\.)(bilivideo\.(com|cn)|hdslb\.com|mountaintoys\.cn|szbdyd\.com|akamaized\.net)$/i;
 
 export class BiliTrafficError extends Error {
   constructor(message, code = 'BILI_TRAFFIC_PAUSED') {
@@ -53,6 +66,11 @@ function retryAfterMs(response, nowMs) {
   return Number.isFinite(at) ? Math.max(0, at - nowMs) : 0;
 }
 
+export function qnForQuality(quality) {
+  const qn = { 360: 16, 480: 32, 720: 64, 1080: 80 }[Number(quality)];
+  return qn ?? null;
+}
+
 export function createBiliClient({
   readHourly = 300,
   readDaily = 2000,
@@ -61,6 +79,8 @@ export function createBiliClient({
   spacingMs = 3000,
   backoffBaseMs = 5 * 60 * 1000,
   backoffMaxMs = 30 * 60 * 1000,
+  mediaRetries = 3,
+  mediaRetryBaseMs = 500,
 } = {}) {
   let queue = Promise.resolve();
   let nextTime = 0;
@@ -198,6 +218,12 @@ export function createBiliClient({
       durationSeconds: data.duration, playCount: data.stat?.view,
       tname: clipped(data.tname, 40),
       pages: (data.pages || []).slice(0, 20).map(p => clipped(p.part, 80)),
+      pageList: (data.pages || []).slice(0, 50).map(p => ({
+        page: Number(p.page) || 0,
+        cid: Number(p.cid) || 0,
+        part: clipped(p.part, 80),
+        duration: Number(p.duration) || 0,
+      })),
       url: `https://www.bilibili.com/video/${bvid}`,
     };
   }
@@ -373,5 +399,174 @@ export function createBiliClient({
     return JSON.parse(text);
   }
 
-  return { popular, view, comments, listUserVideos, nav, search, player, commentsMain, danmakuXml, subtitleBody, ensureBuvid };
+  // ---- 视频内容理解（v0.3.17）：播放地址 / 关键帧雪碧图 / 媒体下载 ----
+
+  // 音轨优先取码率最低的正片音轨（30216 约 64 kbps，16 kHz 单声道转写足够）。
+  async function playurl(bvid, cid, signal, credentials = null, options = {}) {
+    if (!/^BV[A-Za-z0-9]{10}$/.test(String(bvid ?? ''))) throw new Error('只支持合法格式的 BV 号');
+    const pageCid = Number(cid);
+    if (!Number.isSafeInteger(pageCid) || pageCid <= 0) throw new Error('非法的 cid');
+    const data = await request('/x/player/playurl', {
+      bvid, cid: pageCid, fnval: 16, fourk: 1, platform: 'pc',
+    }, signal, { credentials });
+    const rows = Array.isArray(data?.dash?.audio) ? data.dash.audio : [];
+    const audio = rows
+      .filter(row => row && typeof row.baseUrl === 'string' && row.baseUrl)
+      .map(row => ({
+        id: Number(row.id) || 0,
+        bandwidth: Number(row.bandwidth) || 0,
+        codecs: clipped(row.codecs, 40),
+        mime: clipped(row.mimeType, 40),
+        url: row.baseUrl,
+      }))
+      .sort((a, b) => a.bandwidth - b.bandwidth);
+    // 视频流只给"看画面"用：只要 ≤480p 的最低码率档，调用方还会再核对预算。
+    const videoRows = Array.isArray(data?.dash?.video) ? data.dash.video : [];
+    const video = videoRows
+      .filter(row => row && typeof row.baseUrl === 'string' && row.baseUrl)
+      .map(row => ({
+        id: Number(row.id) || 0,
+        bandwidth: Number(row.bandwidth) || 0,
+        width: Number(row.width) || 0,
+        height: Number(row.height) || 0,
+        codecs: clipped(row.codecs, 40),
+        url: row.baseUrl,
+      }))
+      .sort((a, b) => a.bandwidth - b.bandwidth);
+    const seconds = Number(data?.dash?.duration) || Math.round((Number(data?.timelength) || 0) / 1000);
+    return { bvid, cid: pageCid, durationSeconds: seconds, audio, video };
+  }
+
+  // 关键帧雪碧图：B 站把缩略图拼成 n×m 的 jpg（每格 480×270），
+  // 比下载整段视频便宜得多；index 里的秒数就是每格的绝对时间。
+  async function videoshot(bvid, cid, signal, credentials = null) {
+    if (!/^BV[A-Za-z0-9]{10}$/.test(String(bvid ?? ''))) throw new Error('只支持合法格式的 BV 号');
+    const pageCid = Number(cid);
+    if (!Number.isSafeInteger(pageCid) || pageCid <= 0) throw new Error('非法的 cid');
+    const data = await request('/x/player/videoshot', { bvid, cid: pageCid, index: 1 }, signal, { credentials });
+    const images = (Array.isArray(data?.image) ? data.image : [])
+      .map(url => String(url ?? '').trim())
+      .filter(Boolean)
+      .map(url => (url.startsWith('//') ? `https:${url}` : url));
+    return {
+      pvdata: data?.pvdata === true,
+      cols: Math.max(1, Number(data?.img_x_len) || 1),
+      rows: Math.max(1, Number(data?.img_y_len) || 1),
+      cellWidth: Math.max(1, Number(data?.img_x_size) || 480),
+      cellHeight: Math.max(1, Number(data?.img_y_size) || 270),
+      times: Array.isArray(data?.index) ? data.index.map(Number).filter(Number.isFinite) : [],
+      images,
+    };
+  }
+
+  // 媒体（音轨 / 视频流 / 雪碧图）下载：独立白名单、无 Cookie、限大小、限跳转。
+  //
+  // GET 失败最多重试 3 次（2026-11-29 参考 InariNGT-Ofiicial/dsh-bili-humanism 1.7.1：
+  // 「仅对 GET 传输异常最多尝试三次，POST 不重试」；每次重试都重新校验域名与大小，
+  // 删掉半截文件再下，绝不把两次响应拼成一个文件）。
+  // 不重试的情况：地址不在白名单、超过大小上限、4xx（403/404 再试也没用）、被取消。
+  async function downloadMedia(url, { destPath, maxBytes = 80 * 1024 * 1024, signal, timeoutMs = 180_000 } = {}) {
+    if (!destPath) throw new Error('缺少下载目标路径');
+    const limit = Math.max(1, Math.min(256 * 1024 * 1024, Number(maxBytes) || 80 * 1024 * 1024));
+    const startedAt = String(url ?? '').trim();
+    if (!startedAt) throw new Error('缺少媒体地址');
+    const maxAttempts = Math.max(1, Math.min(5, Number(mediaRetries) || 3));
+
+    const tag = (error, code) => {
+      if (error && !error.code) error.code = code;
+      return error;
+    };
+    const retryable = error => {
+      const code = String(error?.code ?? '');
+      if (code === 'MEDIA_FETCH_FAILED' || code === 'MEDIA_STREAM_FAILED') return true;
+      const match = code.match(/^MEDIA_HTTP_(\d{3})$/);
+      if (match) {
+        const status = Number(match[1]);
+        return status === 408 || status === 429 || status >= 500;
+      }
+      return false;
+    };
+
+    const once = async attempt => {
+      let target = startedAt.startsWith('//') ? `https:${startedAt}` : startedAt;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(10_000, Number(timeoutMs) || 180_000));
+      timer.unref?.();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      try {
+        let response = null;
+        for (let hop = 0; hop < 3; hop += 1) {
+          const parsed = new URL(target);
+          if (parsed.protocol !== 'https:' || !MEDIA_HOST.test(parsed.hostname)) {
+            throw tag(new Error('媒体地址不在允许的 CDN 域名内'), 'MEDIA_HOST_DENIED');
+          }
+          try {
+            response = await fetchImpl(parsed, {
+              method: 'GET', redirect: 'manual', signal: controller.signal,
+              headers: { 'User-Agent': BROWSER_UA, Referer: BROWSER_REFERER, Accept: '*/*' },
+            });
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            throw tag(new Error(`媒体请求失败：${clipped(error?.message, 120)}`), 'MEDIA_FETCH_FAILED');
+          }
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location');
+            if (!location) throw tag(new Error(`媒体 CDN 跳转缺少地址（HTTP ${response.status}）`), 'MEDIA_REDIRECT_MISSING');
+            target = new URL(location, parsed).toString();
+            continue;
+          }
+          break;
+        }
+        if (!response) throw tag(new Error('媒体下载失败'), 'MEDIA_FETCH_FAILED');
+        if (!response.ok) throw tag(new Error(`媒体 HTTP ${response.status}`), `MEDIA_HTTP_${response.status}`);
+        const declared = Number(response.headers.get('content-length'));
+        if (Number.isFinite(declared) && declared > limit) {
+          throw tag(new Error('媒体文件超过大小限制'), 'MEDIA_TOO_LARGE');
+        }
+        await mkdir(dirname(destPath), { recursive: true });
+        let bytes = 0;
+        const source = Readable.fromWeb(response.body);
+        source.on('data', chunk => {
+          bytes += chunk.length;
+          if (bytes > limit) controller.abort();
+        });
+        try {
+          await pipeline(source, createWriteStream(destPath));
+        } catch (error) {
+          await rm(destPath, { force: true }).catch(() => undefined);
+          if (bytes > limit) throw tag(new Error('媒体文件超过大小限制'), 'MEDIA_TOO_LARGE');
+          if (signal?.aborted) throw error;
+          throw tag(new Error(`媒体传输中断：${clipped(error?.message, 120)}`), 'MEDIA_STREAM_FAILED');
+        }
+        return {
+          bytes,
+          contentType: clipped(response.headers.get('content-type'), 60),
+          attempts: attempt,
+        };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
+    };
+
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await once(attempt);
+      } catch (error) {
+        if (signal?.aborted) { const e = new Error('请求已取消'); e.name = 'AbortError'; throw e; }
+        lastError = error;
+        await rm(destPath, { force: true }).catch(() => undefined);
+        if (!retryable(error) || attempt === maxAttempts) throw error;
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, Number(mediaRetryBaseMs) || 0) * attempt));
+      }
+    }
+    throw lastError ?? new Error('媒体下载失败');
+  }
+return {
+    popular, view, comments, listUserVideos, nav, search, player, commentsMain, danmakuXml, subtitleBody, ensureBuvid,
+    playurl, videoshot, downloadMedia,
+  };
 }
+

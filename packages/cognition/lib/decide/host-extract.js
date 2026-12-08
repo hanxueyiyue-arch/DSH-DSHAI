@@ -8,7 +8,7 @@ const HARNESS_MARK = 'cognition-extract';
 
 const SYSTEM_PROMPT = [
   '你是记忆抽取器。输入是一批刚发生的对话轮次（userText 是用户说的话，selfText 是你说的话）。',
-  '只输出一个 JSON 对象：{"memories":[{"kind":"fact|inference|uncertain","layer":"episodic|preference","title":"","content":"","quote":"","confidence":0.6,"importance":3,"tags":[]}]}',
+  '只输出一个 JSON 对象：{"memories":[{"kind":"fact|inference|uncertain","layer":"episodic|preference","title":"","content":"","quote":"","quoteFrom":"user|self","confidence":0.6,"importance":3,"tags":[]}]}',
   '规则：',
   '1. 只记录输入里明确出现的信息，不推测、不补全、不编造。',
   '1b. 每条必须给 quote：从 userText 里逐字复制的片段，不改写、不跨句、不拼接。quote 会与原文核对；对不上的候选会被直接丢弃。',
@@ -16,8 +16,13 @@ const SYSTEM_PROMPT = [
   '    例：userText「我不太喜欢别人叫我老板」→ 只能记「用户不喜欢被叫老板」，绝不能记成「用户叫老板」或「用户称呼是我叫老板」。',
   '    例：userText「我对猫毛过敏，别推荐有猫的地方」→ 记「用户对猫毛过敏」+「不要推荐有猫的地方」，不能省掉否定。',
   '2. 最多 3 条；没有值得长期记的就输出 {"memories":[]}。',
-  '3. 用户明确表达偏好时 layer=preference；其余 episodic。',
+  '3. 一律 layer=episodic。约定与偏好不再由后台抽取——那是她自己整理的（owner.add/update/remove），这里只记发生过的事。',
   '4. selfText 是你自己说过的话，不是事实依据：不要从自己的回复里提取用户的习惯、经历或偏好。',
+  '4b. 但你自己的新认知可以记：如果这一轮你自己明确说出了新的理解、联想或兴趣（不是复述用户、不是寒暄、不是表态），最多记 1 条。',
+  '    这一条的 kind 只能是 inference 或 uncertain，绝不能是 fact；quote 必须逐字复制自 selfText，并写明 "quoteFrom":"self"；confidence 不超过 0.5。',
+  '    例：selfText「对内共生假说我很感兴趣，它其实说明合作也能推动演化」→ 可记 inference「我对内共生假说感兴趣，并把它理解为合作推动演化」。',
+  '    反例（不要记）：selfText「好呀」「收到」「我先安静一会儿」这类表态和寒暄。',
+  '4c. 自我认知的 title 用第一人称起头（我想 / 我觉得 / 我对…感兴趣），不要写成关于用户的句子。',
   '5. 没有用户原话直接支持的推断，kind 必须是 inference 或 uncertain，不能写 fact。',
   '6. title 不超过 40 字，content 不超过 300 字；tags 用 1–3 个短词。',
   '7. 不要记录寒暄、语气词、临时的情绪波动。',

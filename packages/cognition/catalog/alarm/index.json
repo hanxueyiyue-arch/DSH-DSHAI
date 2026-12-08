@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "domain": "alarm",
+  "count": 3,
+  "tools": [
+    {
+      "tool": "alarm.list",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": true,
+      "selfService": true,
+      "cost": "free",
+      "description": "列出她自己的闹钟（每天固定时间），含 id、时间、说明、今天是否已响过。",
+      "args": {}
+    },
+    {
+      "tool": "alarm.remove",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "删掉一个闹钟；需要先用 alarm.list 拿到 id。",
+      "args": {
+        "id": "alarm.list 返回的 id"
+      }
+    },
+    {
+      "tool": "alarm.set",
+      "layer": "bus",
+      "callableBy": [
+        "cognition"
+      ],
+      "domain": "alarm",
+      "readOnly": false,
+      "selfService": true,
+      "cost": "free",
+      "description": "设一个每天固定时间的闹钟（例如每天 08:00 写日记）。只影响她自己的日程，不对外界做事。",
+      "args": {
+        "time": "HH:MM，24 小时制，例如 08:00",
+        "label": "可选，一句话说明这个闹钟是干嘛的（≤60 字）"
+      }
+    }
+  ]
+}

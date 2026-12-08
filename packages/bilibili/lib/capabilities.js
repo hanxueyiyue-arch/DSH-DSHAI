@@ -72,6 +72,11 @@ export const CAPABILITIES = Object.freeze([
     reason: '读取视频公开弹幕与评论', serviceMethod: 'readAudience',
   }),
   Object.freeze({
+    id: 'video.media', label: '视频内容（转写+画面）', category: PUBLIC_READ, risk: 'low',
+    ...READ, targetScope: 'public', defaultState: 'allow',
+    reason: '取公开音轨做本地语音转写、取关键帧，用于理解视频实际内容', serviceMethod: 'watchVideo',
+  }),
+  Object.freeze({
     id: 'user.videos.read', label: 'UP 主视频列表', category: PUBLIC_READ, risk: 'low',
     ...READ, targetScope: 'public', defaultState: 'allow',
     reason: '读取 UP 主公开视频列表', serviceMethod: 'listUserVideos',

@@ -13,6 +13,8 @@
 //      的 TTL / recover / 对账处理。绝不能把"未取得 usage"等同于"费用为零"。
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 const BOOTSTRAP_ESTIMATE_TOKENS = 24_000;
 const ESTIMATE_GROWTH = 1.2;
@@ -38,18 +40,139 @@ export class BudgetBlockedError extends Error {
   constructor(message, detail = null) {
     super(message);
     this.name = 'BudgetBlockedError';
-    this.code = 'BUDGET_BLOCKED';
-    if (detail) this.detail = detail;
+    this.code = detail?.code ?? 'BUDGET_BLOCKED';
+    this.detail = detail ?? null;
   }
 }
 
 export function createBudgetGate({
   getBudget = () => null,
   clock = () => Date.now(),
-  logger = null
+  logger = null,
+  // 试跑运行级额度（2026-12-01）：不依赖 Budget 的按日桶，跨午夜、重启继续累计。
+  // { file, tokens, required }  —— tokens 是"预留与停止后续调用的阈值"，不是实际计费硬顶。
+  runBudget = null
 } = {}) {
   // kind -> 上次成功结算的真实 token 总数
   const lastUsed = new Map();
+
+  // ---- 试跑运行级账本（跨午夜/重启累计，原子预留）----
+  let runLock = Promise.resolve();
+  function withRunLock(fn) {
+    const next = runLock.then(fn, fn);
+    runLock = next.then(() => undefined, () => undefined);
+    return next;
+  }
+  const isCount = value => Number.isSafeInteger(value) && value >= 0;
+  function readRunState() {
+    const strictCost = Number(runBudget?.costMicros) > 0;
+    if (!runBudget?.file) return { settledTokens: 0, settledCostMicros: 0, pending: {}, existed: false };
+    let text = null;
+    try {
+      text = readFileSync(runBudget.file, 'utf8');
+    } catch (error) {
+      // 文件不存在 = 首次创建；其它读失败 = 已有账本不可读，必须暂停。
+      if (error?.code === 'ENOENT') return { settledTokens: 0, settledCostMicros: 0, pending: {}, existed: false };
+      return { corrupt: true, reason: `read-error:${error?.code ?? error?.message}` };
+    }
+    let raw = null;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      return { corrupt: true, reason: 'parse-error' };
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { corrupt: true, reason: 'shape-error' };
+    // 已有账本：累计字段必须完整。启用金额上限时还要求 settledCostMicros 明确存在。
+    const settledTokens = raw.settledTokens === undefined ? 0 : raw.settledTokens;
+    const settledCostMicros = raw.settledCostMicros === undefined ? 0 : raw.settledCostMicros;
+    if (strictCost && raw.settledCostMicros === undefined) return { corrupt: true, reason: 'missing-settled-cost' };
+    if (!isCount(settledTokens)) return { corrupt: true, reason: 'invalid-settled-tokens' };
+    if (!isCount(settledCostMicros)) return { corrupt: true, reason: 'invalid-settled-cost' };
+    const pendingRaw = raw.pending === undefined ? {} : raw.pending;
+    if (!pendingRaw || typeof pendingRaw !== 'object' || Array.isArray(pendingRaw)) {
+      return { corrupt: true, reason: 'invalid-pending' };
+    }
+    const pending = {};
+    for (const [key, item] of Object.entries(pendingRaw)) {
+      if (!item || typeof item !== 'object') return { corrupt: true, reason: `invalid-pending-entry:${key}` };
+      const tokens = item.tokens;
+      if (!isCount(tokens)) return { corrupt: true, reason: `invalid-pending-tokens:${key}` };
+      // 启用金额上限时，每笔预留都必须带明确金额；缺字段不能按零读。
+      if (strictCost && item.costMicros === undefined) return { corrupt: true, reason: `missing-pending-cost:${key}` };
+      const costMicros = item.costMicros === undefined ? 0 : item.costMicros;
+      if (!isCount(costMicros)) return { corrupt: true, reason: `invalid-pending-cost:${key}` };
+      pending[key] = { ...item, tokens, costMicros };
+    }
+    return { settledTokens, settledCostMicros, pending, existed: true };
+  }
+  function writeRunState(state) {
+    if (!runBudget?.file) return;
+    mkdirSync(dirname(runBudget.file), { recursive: true });
+    const tmp = `${runBudget.file}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    renameSync(tmp, runBudget.file);
+  }
+  const pendingSum = (state, key) => Object.values(state.pending || {})
+    .reduce((sum, item) => sum + (Number(item?.[key]) || 0), 0);
+
+  /** 只读快照：供看门狗/对账读取，不参与判断。 */
+  function runBudgetSnapshot() {
+    const state = readRunState();
+    if (state.corrupt) return { corrupt: true, reason: state.reason, capTokens: runBudget?.tokens ?? null };
+    return {
+      settledTokens: state.settledTokens,
+      settledCostMicros: state.settledCostMicros,
+      reservedTokens: pendingSum(state, 'tokens'),
+      reservedCostMicros: pendingSum(state, 'costMicros'),
+      pending: Object.keys(state.pending || {}).length,
+      capTokens: runBudget?.tokens ?? null,
+      capCostMicros: runBudget?.costMicros ?? null
+    };
+  }
+
+  /** 结算运行级账本：真实用量/金额入已结算；拿不到 usage 或宿主结算失败时保留原预留。 */
+  async function settleRun(runId, outcome, settleResult = null, settleFailed = false) {
+    if (!runBudget) return;
+    await withRunLock(() => {
+      const state = readRunState();
+      if (state.corrupt) return; // 账本坏了不覆盖，留给人工排查
+      const entry = state.pending?.[runId];
+      if (!entry) return;
+      delete state.pending[runId];
+      const strictCost = Number(runBudget.costMicros) > 0;
+      const usageTokens = totalUsageTokens(outcome?.usage ?? null);
+      const settleTokens = settleResult?.tokens;
+      const settleCost = settleResult?.cost?.micros;
+      const tokensValid = !settleFailed && isCount(settleTokens);
+      const costValid = !settleFailed && isCount(settleCost);
+      const tokens = tokensValid ? settleTokens : usageTokens;
+      // 只有明确、有效的结算金额才能替换预留；null/缺字段/非法都不算。
+      if (settleFailed || (strictCost && !costValid)) {
+        state.pending[`${runId}:unreconciled`] = {
+          tokens: entry.tokens,
+          costMicros: entry.costMicros,
+          unknown: true,
+          unreconciled: true,
+          at: clock()
+        };
+        writeRunState(state);
+        return;
+      }
+      if (tokens !== null) {
+        state.settledTokens += tokens;
+        state.settledCostMicros += costValid ? settleCost : 0;
+        writeRunState(state);
+        return;
+      }
+      state.pending[`${runId}:unknown`] = {
+        tokens: entry.tokens,
+        costMicros: entry.costMicros,
+        unknown: true,
+        at: clock()
+      };
+      writeRunState(state);
+    });
+  }
 
   /**
    * 解析预算服务，返回三态之一：
@@ -128,38 +251,95 @@ export function createBudgetGate({
    */
   async function wrap({ kind, provider, model, maxOutputTokens = null }, run) {
     const resolved = resolveService();
-    if (resolved.state === 'absent') {
-      // 预算没装或用户主动禁用：照常调用，不作为失败。
-      const outcome = await run();
-      return { result: outcome?.result ?? null, budget: null };
-    }
     if (resolved.state === 'broken') {
       // 预算装了但坏了：宁可这轮不调用，也不静默放行。
       throw new BudgetBlockedError(`预算服务不可用（${resolved.reason}），拒绝发起付费调用`, {
         reason: resolved.reason
       });
     }
-    const budget = resolved.budget;
+    // 试跑模式：预算服务缺失时也拒绝付费调用（不能"没有预算就直通"）。
+    if (resolved.state === 'absent' && runBudget?.required) {
+      throw new BudgetBlockedError('试跑要求预算服务可用，但当前未检测到 budget 服务', {
+        reason: 'budget-absent'
+      });
+    }
 
     const runId = `cognition-${kind}-${randomUUID()}`;
     const estimatedInputTokens = estimateFor(kind);
+    const budget = resolved.state === 'ok' ? resolved.budget : null;
 
-    try {
-      await budget.reserve({
-        runId,
-        provider,
-        model,
-        estimatedInputTokens,
-        ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
-        caller: 'cognition',
-        taskId: kind
+    // 1) 先向宿主预留，拿到本次的 Token 与金额上界（金额由宿主价目表算出）。
+    let reservation = null;
+    if (budget) {
+      try {
+        reservation = await budget.reserve({
+          runId,
+          provider,
+          model,
+          estimatedInputTokens,
+          ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+          caller: 'cognition',
+          taskId: kind
+        });
+      } catch (error) {
+        throw new BudgetBlockedError(`预算预留失败：${error?.message ?? error}`, {
+          code: error?.code ?? null,
+          runId,
+          estimatedInputTokens
+        });
+      }
+    }
+
+    const requestUpper = Number(reservation?.tokens) > 0
+      ? Number(reservation.tokens)
+      : estimatedInputTokens + (Number.isFinite(maxOutputTokens) ? maxOutputTokens : 0);
+    const reservationCost = reservation?.cost?.micros;
+    const reservationCostValid = Number.isInteger(reservationCost) && reservationCost >= 0;
+    // 配了整场金额上限却拿不到合法预留金额：拒绝，不能按零估算放行。
+    if (runBudget && Number(runBudget.costMicros) > 0 && !reservationCostValid) {
+      if (budget && typeof budget.release === 'function') {
+        try { await budget.release({ runId }); } catch { /* 释放失败不影响拒绝 */ }
+      }
+      throw new BudgetBlockedError('试跑配置了金额上限，但预留阶段没有返回合法金额', {
+        code: 'RUN_BUDGET_COST_UNKNOWN', runId, reservationCost: reservationCost ?? null
       });
-    } catch (error) {
-      throw new BudgetBlockedError(`预算预留失败：${error?.message ?? error}`, {
-        code: error?.code ?? null,
-        runId,
-        estimatedInputTokens
+    }
+    const requestCostUpper = reservationCostValid ? reservationCost : 0;
+
+    // 2) 运行级额度：原子比较"已结算 + 未结算预留 + 本次上界（Token 与金额）"，并占用。
+    if (runBudget) {
+      const check = await withRunLock(() => {
+        const state = readRunState();
+        if (state.corrupt) return { ok: false, corrupt: true, reason: state.reason };
+        const committedTokens = state.settledTokens + pendingSum(state, 'tokens') + requestUpper;
+        const committedCost = state.settledCostMicros + pendingSum(state, 'costMicros') + requestCostUpper;
+        const capTokens = Number(runBudget.tokens);
+        const capCost = Number(runBudget.costMicros);
+        if (Number.isFinite(capTokens) && committedTokens > capTokens) {
+          return { ok: false, kind: 'tokens', committed: committedTokens, cap: capTokens };
+        }
+        if (Number.isFinite(capCost) && capCost > 0 && committedCost > capCost) {
+          return { ok: false, kind: 'cost', committed: committedCost, cap: capCost };
+        }
+        state.pending[runId] = { tokens: requestUpper, costMicros: requestCostUpper, at: clock(), kind };
+        writeRunState(state);
+        return { ok: true, committedTokens, committedCost };
       });
+      if (!check.ok) {
+        if (budget && typeof budget.release === 'function') {
+          try { await budget.release({ runId }); } catch { /* 释放失败不影响拒绝 */ }
+        }
+        if (check.corrupt) {
+          throw new BudgetBlockedError(`试跑账本无法读取（${check.reason}），拒绝付费调用`, {
+            code: 'RUN_BUDGET_LEDGER_CORRUPT', runId, reason: check.reason
+          });
+        }
+        const label = check.kind === 'cost' ? '金额' : 'Token';
+        throw new BudgetBlockedError(
+          `试跑${label}额度不足：已结算+已预留+本次上界 ${check.committed} > 上限 ${check.cap}`,
+          { code: 'RUN_BUDGET_EXCEEDED', runId, kind: check.kind, committed: check.committed, cap: check.cap }
+        );
+      }
     }
 
     let outcome = null;
@@ -172,29 +352,30 @@ export function createBudgetGate({
 
     const usage = outcome?.usage ?? null;
     const tokens = totalUsageTokens(usage);
-    try {
-      if (tokens !== null) {
-        await budget.settle({ runId, usage });
-        lastUsed.set(kind, tokens);
-      } else {
-        // 没有可信 usage：预留保持 pending，不 release、不按 0 结算。
-        // Budget 会按 TTL 标成 pending-overdue，后续由 recover/对账处理。
-        logger?.warn?.('[cognition] 模型调用未返回可信 usage，预留保持 pending 等待对账', {
-          kind,
-          runId
-        });
+    let settleResult = null;
+    let settleFailed = false;
+    if (budget) {
+      try {
+        if (tokens !== null) {
+          settleResult = await budget.settle({ runId, usage });
+          if (settleResult?.ok === false) settleFailed = true;
+          else lastUsed.set(kind, tokens);
+        } else {
+          logger?.warn?.('[cognition] 模型调用未返回可信 usage，预留保持 pending 等待对账', { kind, runId });
+        }
+      } catch (error) {
+        settleFailed = true;
+        logger?.warn?.('[cognition] 预算结算失败，保留原预留等待对账', { error: error?.message, runId });
       }
-    } catch (error) {
-      logger?.warn?.('[cognition] 预算结算失败，预留可能进入 uncertain', {
-        error: error?.message,
-        runId
-      });
     }
+    await settleRun(runId, outcome, settleResult, settleFailed);
 
     if (failure) throw failure;
     return {
       result: outcome?.result ?? null,
-      budget: { level: 'open', estimatedInputTokens, tokens, runId }
+      budget: budget
+        ? { level: 'open', estimatedInputTokens, tokens, costMicros: settleResult?.cost?.micros ?? null, runId }
+        : null
     };
   }
 
@@ -202,6 +383,7 @@ export function createBudgetGate({
     wrap,
     peek,
     estimateFor,
+    runBudgetSnapshot,
     /** 仅供测试与诊断读取，不参与业务判断。 */
     observed: () => new Map(lastUsed)
   };

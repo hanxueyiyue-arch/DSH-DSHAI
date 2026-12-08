@@ -1,9 +1,12 @@
 // S3 最小循环：perceive → recall → appraise → decide → act → outcome → learn。
+import { readEvolved } from '../self/persona-evolve.js';
 // decide 可注入（测试/以后接模型）；默认只对认证用户的消息做确定性回执。
 // act 不发送，只把意图交出去；tool-result 带 correlationId 回来才算闭环。
 
 import { randomUUID } from 'node:crypto';
 import { recallMemories, emptyRecall, cuesFromRecall } from '../memory/recall.js';
+import { recallForIntent } from '../memory/recall-router.js';
+import { queryHistory } from '../memory/history-query.js';
 import { recallP4 } from '../memory/recall-p4.js';
 import { addMemory, upsertObservationSource } from '../memory/write.js';
 import { encodeEvent } from '../memory/encode.js';
@@ -20,9 +23,13 @@ import { classifyDelayedFeedback, feedbackKey, textHash } from '../self/social-f
 import { activeTraits, deriveTraits } from '../self/traits.js';
 import { activeSpeakHabits, speakContextsFor } from '../self/speak-habits.js';
 import { appendDormantTraits } from '../state/dormant-traits.js';
+import { SENT_LEDGER_MAX } from '../state/schema.js';
+import { dayKey } from '../state/paths.js';
+import { readOwnerLists } from '../owner/owner-lists.js';
 import { buildCatalog, findTool } from '../capability/catalog.js';
 import { searchCatalog } from '../capability/search.js';
 import { recordUsage } from '../capability/skills.js';
+import { canonicalToolName } from '../capability/tool-aliases.js';
 
 export const LOOP_STAGES = Object.freeze([
   'perceive',
@@ -45,7 +52,26 @@ const INVOKE_TIMEOUT_MS = 10 * 60_000;
 // 待回执行动上限：超过时明确拒绝新行动，不静默截断旧关联。
 export const PENDING_LIMIT = 256;
 
-function queryOf(event, memories = [], now = event?.at) {
+// 从"这一轮为什么醒"里取检索词（B3）：reason 是她自己的话，origin 带上工具/对象。
+export function wakeQueryOf(event) {
+  const payload = event?.payload ?? {};
+  // 2026-12-01：区分"字段不存在（旧事件兼容）"与"明确没有线索（跳过检索）"。
+  if (Object.prototype.hasOwnProperty.call(payload, 'recallCue')) {
+    const cue = typeof payload.recallCue === 'string' ? payload.recallCue.trim() : '';
+    return cue.slice(0, 200);
+  }
+  const parts = [];
+  const reason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
+  if (reason) parts.push(reason);
+  const origin = payload.origin;
+  if (origin && typeof origin === 'object') {
+    if (typeof origin.tool === 'string' && origin.tool) parts.push(origin.tool);
+    if (typeof origin.target === 'string' && origin.target) parts.push(origin.target);
+  }
+  return parts.join(' ').trim().slice(0, 200);
+}
+
+export function queryOf(event, memories = [], now = event?.at) {
   if (event?.type === 'owner-message' || event?.type === 'owner-feedback') {
     const text = event?.payload?.text;
     if (typeof text === 'string') return text.slice(0, 300);
@@ -54,8 +80,27 @@ function queryOf(event, memories = [], now = event?.at) {
   if (event?.type === 'tick') {
     const due = findDueMemory(memories, now);
     if (due) return `${due.title ?? ''} ${due.content ?? ''}`.trim().slice(0, 200);
+    // 不是到期旧事（工具结果续接 / 内在触发 / 她自己开的回合）：用"为什么醒"当检索词。
+    return wakeQueryOf(event);
   }
+  if (event?.type === 'self-turn') return wakeQueryOf(event);
   return '';
+}
+
+// 检索词的来源：用来回答"这次为什么没召回"——是没给词，还是给了但没命中。
+//   B3 之后动作回合也有词了：到期旧事记 due，"为什么醒"记 wake-reason。
+export function querySourceOf(event, memories = [], now = event?.at) {
+  const type = event?.type;
+  if (type === 'owner-message' || type === 'owner-feedback') {
+    const text = event?.payload?.text;
+    return typeof text === 'string' && text.trim() ? 'owner-text' : 'none';
+  }
+  if (type === 'tick') {
+    if (findDueMemory(memories, now)) return 'due';
+    return wakeQueryOf(event) ? 'wake-reason' : 'none';
+  }
+  if (type === 'self-turn') return wakeQueryOf(event) ? 'wake-reason' : 'none';
+  return 'none';
 }
 
 // 到点、未被追问、未被替代的最早一条；tick 的召回、默认策略和习惯都用它。
@@ -74,6 +119,63 @@ export function findDueMemory(memories, now = Date.now()) {
       )
       .sort((a, b) => a.followUpAt - b.followUpAt)[0] ?? null
   );
+}
+
+/** 空返回的原因码：优选用 payload.result.reason（例如 ASR_MODEL_MISSING）。 */
+function emptyResultCode(payload, intent, observations) {
+  if (intent?.type !== 'invoke' || observations > 0) return null;
+  const result = payload?.result && typeof payload.result === 'object' ? payload.result : null;
+  const code = result?.reason ?? payload?.reason ?? null;
+  return typeof code === 'string' && code.trim() ? code.trim().slice(0, 40) : null;
+}
+
+/** 空返回的原因说明：优先用人话 message，其次原因码。 */
+function emptyResultMessage(payload) {
+  const result = payload?.result && typeof payload.result === 'object' ? payload.result : null;
+  const message = result?.message ?? payload?.message ?? null;
+  if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 120);
+  const code = result?.reason ?? payload?.reason ?? null;
+  return typeof code === 'string' && code.trim() ? code.trim().slice(0, 40) : '没有返回内容';
+}
+
+/**
+ * 找最近一次"已发出"的 send 行动，供延迟社交反馈挂证据。
+ *
+ * 2026-11-30（P1）之后发送不再写长期记忆，所以首选运行态 `sentLedger`；
+ * 迁移期或旧状态里还留着 action 记忆，作为回退分支保留，保证跨版本行为连续。
+ *
+ * @returns {{actionId:string, topics:string[], at:number, fromLedger:boolean}|null}
+ */
+export function latestSendAction(memory, cutoff = 0) {
+  const ledger = (Array.isArray(memory?.sentLedger) ? memory.sentLedger : [])
+    .filter(row => row && typeof row.actionId === 'string' && Number(row.at) >= cutoff)
+    .sort((a, b) => Number(b.at) - Number(a.at));
+  if (ledger.length > 0) {
+    const row = ledger[0];
+    return {
+      actionId: row.actionId,
+      topics: Array.isArray(row.topics) ? row.topics : [],
+      at: Number(row.at),
+      fromLedger: true
+    };
+  }
+  const legacy = (Array.isArray(memory?.memories) ? memory.memories : [])
+    .filter(
+      row =>
+        row?.kind === 'action' &&
+        row?.source?.intentType === 'send' &&
+        typeof row?.source?.actionId === 'string' &&
+        Number(row.occurredAt) >= cutoff
+    )
+    .sort((a, b) => Number(b.occurredAt) - Number(a.occurredAt));
+  if (legacy.length === 0) return null;
+  const row = legacy[0];
+  return {
+    actionId: row.source.actionId,
+    topics: Array.isArray(row.source.topics) ? row.source.topics : [],
+    at: Number(row.occurredAt),
+    fromLedger: false
+  };
 }
 
 export function followUpText(due) {
@@ -147,6 +249,47 @@ function intentProblem(intent, event) {  if (!INTENT_TYPES.includes(intent?.type
 // 她约了"过一会儿再想这件事"：把理由写成一条带 followUpAt 的计划记忆。
 // wake 到点触发 tick 时，findDue 会把它当成"到期旧事"交回给她；
 // 处理过后由 followUpAskedAt 标记，不会反复触发。
+// 同一件事还没办完，她又排了一次 → 更新那条，而不是再开一条。
+// 判"同一件"用正文的二字组相似度（自然语言下最稳的近似判据）。
+const PLAN_DEDUPE_SIMILARITY = 0.5;
+const planBigrams = value => {
+  const t = String(value ?? '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+  const set = new Set();
+  for (let i = 0; i + 1 < t.length; i += 1) set.add(t.slice(i, i + 2));
+  return set;
+};
+const planSimilarity = (a, b) => {
+  const ga = planBigrams(a);
+  const gb = planBigrams(b);
+  if (ga.size === 0 || gb.size === 0) return 0;
+  let both = 0;
+  for (const g of ga) if (gb.has(g)) both += 1;
+  return both / (ga.size + gb.size - both);
+};
+
+/** 有同类未完成的计划就更新它；返回被更新的行，没有则返回 null。 */
+export function upsertSelfPlan(memory, plan, { now = Date.now() } = {}) {
+  if (!plan) return null;
+  const reason = String(plan.content ?? '');
+  const rows = Array.isArray(memory?.memories) ? memory.memories : [];
+  let best = null;
+  let bestScore = 0;
+  for (const row of rows) {
+    if (!row || row.archivedAt || row.supersededBy) continue;
+    if (row?.source?.selfPlan !== true) continue;
+    if (row.followUpAskedAt) continue;
+    const score = planSimilarity(reason, row.content);
+    if (score > bestScore) { bestScore = score; best = row; }
+  }
+  if (!best || bestScore < PLAN_DEDUPE_SIMILARITY) return null;
+  best.content = reason.slice(0, 500);
+  best.title = plan.title;
+  best.followUpAt = plan.followUpAt;
+  best.updatedAt = new Date(now).toISOString();
+  best.planMergedCount = Number(best.planMergedCount || 1) + 1;
+  return { row: best, similarity: Number(bestScore.toFixed(2)), count: best.planMergedCount };
+}
+
 export function planMemoryInput(intent, event) {
   if (!intent || intent.type !== 'wake') return null;
   if (!Number.isFinite(intent.wakeAt)) return null;
@@ -169,11 +312,125 @@ function resultSummary(payload) {
   if (payload?.error) return `失败：${String(payload.error.message ?? payload.error.code ?? 'unknown').slice(0, 160)}`;
   const value = payload?.result;
   if (value === undefined) return '已执行';
-  try {
-    return `结果：${JSON.stringify(value).slice(0, 160)}`;
-  } catch {
-    return '已执行';
+  // 只留人话：整份 JSON 会把结果台账冲成调试垃圾（历史 action 记忆里就有这个噪声）。
+  if (value && typeof value === 'object') {
+    if (value.ok === false) {
+      const reason = value.error?.message ?? value.reason ?? value.error?.code ?? '未说明原因';
+      return `失败：${String(reason).slice(0, 160)}`;
+    }
+    if (Array.isArray(value.items)) return `返回 ${value.items.length} 条`;
+    if (value.ok === true) {
+      if (typeof value.count === 'number') return `完成（${value.count} 条）`;
+      if (typeof value.author === 'string' || typeof value.title === 'string') return '已取回内容';
+      return '已完成';
+    }
   }
+  if (typeof value === 'string') return value.slice(0, 120);
+  return '已执行';
+}
+
+// P2：动作记忆的写法——写人话，不写工具回执和技术原因码。
+//   title   ：一眼看出"用了什么工具、成没成"
+//   content ：一句人话；连续失败时带次数
+function actionMemoryWording({ intent, toolName, ok, observations, reasonCode, payload, mergeTarget, count = 1, ownerLabel = '用户' }) {
+  const type = intent?.type ?? 'invoke';
+  const owner = String(ownerLabel ?? '').trim() || '用户';
+  const times = count > 1 ? ` ${count} 次` : '';
+  if (type === 'send') {
+    return {
+      title: '发送消息',
+      content: `我对${owner}说：${String(intent?.text ?? '').slice(0, 500)}\n发送结果：${resultSummary(payload)}`
+    };
+  }
+  if (type === 'wake') {
+    const at = Number(payload?.result?.at);
+    const when = Number.isFinite(at) ? new Date(at).toLocaleTimeString('zh-CN', { hour12: false }).slice(0, 5) : '稍后';
+    return { title: '安排提醒', content: `我给自己排了个提醒：${when} 再看看` };
+  }
+  const label = toolName ?? '一个工具';
+
+  // 有明确"做了什么"的工具，写一句人话，而不是"拿到了 N 条内容"。
+  const result = payload?.result && typeof payload.result === 'object' ? payload.result : null;
+  if (type === 'invoke' && ok && result) {
+    if (toolName === 'diary.write') {
+      const day = String(result.day ?? '');
+      const id = String(result.id ?? '');
+      return { title: '写日记', content: `我把日记写进去了${day ? `（${day}` : '（'}日记编号 ${id || '未知'}）`.replace('（日记', '（日记') };
+    }
+    if (toolName === 'diary.read') {
+      return { title: '读日记', content: `我翻了自己写的日记${result.id ? `（${result.id}）` : ''}` };
+    }
+    if (toolName === 'diary.list') {
+      const n = Array.isArray(result) ? result.length : null;
+      return { title: '看日记列表', content: `我看了看自己写过哪些日记${n !== null ? `（${n} 篇）` : ''}` };
+    }
+    if (toolName === 'alarm.set' && result.alarm) {
+      return { title: '设闹钟', content: `我设了个闹钟：${result.alarm.time ?? ''} ${result.alarm.label ?? ''}`.trim() };
+    }
+    if (toolName === 'alarm.remove') {
+      return { title: '删闹钟', content: '我删掉了一个闹钟' };
+    }
+  }
+  if (!ok) {
+    return {
+      title: `${label} 失败`,
+      content: `我用 ${label} 失败了${times ? `${times}` : ''}：${emptyResultMessage(payload)}${mergeTarget ? `（${mergeTarget}）` : ''}`
+    };
+  }
+  if (observations === 0) {
+    const reason = reasonCode ? emptyResultMessage(payload) : '没有带回内容';
+    return {
+      title: `${label} 没有反应`,
+      content: `我用 ${label} 试了${times ? `${times}` : ''}，没有反应：${reason}${mergeTarget ? `（${mergeTarget}）` : ''}`
+    };
+  }
+  return {
+    title: `用 ${label} 做事`,
+    content: `我用 ${label} 拿到了 ${observations} 条内容${mergeTarget ? `（${mergeTarget}）` : ''}`
+  };
+}
+
+// 出站台账：她说了什么、调了什么工具，各记一行，带精确时刻。
+async function recordSpeechOut(store, event, intent, clock = () => Date.now()) {
+  const text = String(intent?.text ?? '').trim();
+  if (!text || typeof store?.appendExperience !== 'function') return;
+  await store.appendExperience({
+    id: `speech-${intent?.intentId ?? `${event?.id ?? 'e'}-${randomUUID()}`}`,
+    type: 'speech-out',
+    direction: 'out',
+    at: Number.isFinite(intent?.at) ? intent.at : clock(),
+    actor: { kind: 'self' },
+    payload: { text: text.slice(0, 2000), replyTo: intent?.replyTo ?? null, correlationId: intent?.correlationId ?? null }
+  });
+}
+
+async function recordToolCall(store, event, intent, clock = () => Date.now()) {
+  if (typeof store?.appendExperience !== 'function') return;
+  await store.appendExperience({
+    id: `tool-call-${intent?.intentId ?? `${event?.id ?? 'e'}-${randomUUID()}`}`,
+    type: 'tool-call',
+    direction: 'out',
+    at: Number.isFinite(intent?.at) ? intent.at : clock(),
+    actor: { kind: 'self' },
+    payload: {
+      tool: String(intent?.tool ?? intent?.name ?? ''),
+      args: intent?.args ?? null,
+      correlationId: intent?.correlationId ?? null
+    }
+  });
+}
+
+async function recordSpeechBlocked(store, event, reason, clock = () => Date.now()) {
+  if (typeof store?.appendExperience !== 'function') return;
+  const at = clock();
+  await store.appendExperience({
+    id: `speech-blocked-${event?.id ?? 'e'}-${at}`,
+    type: 'speech-blocked',
+    direction: 'out',
+    at,
+    actor: { kind: 'self' },
+    payload: { reason: String(reason ?? '').slice(0, 200), forEventId: event?.id ?? null }
+  });
 }
 
 // invoke 成功的回执是一条“观察”，不是“行动记录”：行动已在活动流水里。
@@ -237,7 +494,7 @@ function observationInput(payload, event, correlationId, intent = null) {
 
 // 观察的来源键与阅读进度：只有"针对同一个 bvid 的读取"才合并。
 // discover（搜索列表）不参与合并——搜到的列表不是"看过某个东西"。
-const OBSERVATION_MERGE_TOOLS = /bilibili\.(video|subtitles|audience)$/;
+const OBSERVATION_MERGE_TOOLS = /bili\.(audience|watch)$/;
 export function observationSourceMeta(payload, intent = null, atMs = 0) {
   const tool = String(intent?.tool ?? payload?.tool ?? '');
   const args = intent?.args && typeof intent.args === 'object' ? intent.args : {};
@@ -249,12 +506,15 @@ export function observationSourceMeta(payload, intent = null, atMs = 0) {
   if (!OBSERVATION_MERGE_TOOLS.test(tool) || !bvid) return meta;
   meta.key = `bvid:${bvid}`;
   const from = Number.isFinite(Number(args.from)) ? Number(args.from) : 0;
+  // "看完没"按工具各自返回的语义取：字幕看 truncated，watch 看 done（窗口读到片尾）。
+  const done = tool.endsWith('.subtitles')
+    ? result?.truncated === false
+    : (tool.endsWith('.watch') ? result?.done === true : true);
   meta.progress = {
     tool,
     from,
     ...(Number.isFinite(nextFrom) ? { to: nextFrom, nextFrom } : {}),
-    // 字幕：truncated=false 表示这一段已经到结尾；video/audience 本身没有分页，读到就算完整。
-    done: tool.endsWith('.subtitles') ? result?.truncated === false : true,
+    done,
     lastAt: Number(atMs) || 0
   };
   return meta;
@@ -270,24 +530,336 @@ function recentInsights(memory, { limit = 3 } = {}) {
     .map(row => ({ id: row.id, title: row.title, content: row.content }));
 }
 
-// 只给决策提供最近一两篇日记的“自述背景”；日记不是事实来源，不能反过来当证据。
-async function recentDiary(store, { limit = 2 } = {}) {
+// 日记固定块（2026-11-29）：给"今天"和"昨天"的日记正文，各自全篇（每天上限 2000 字）。
+// 与写日记那一轮的 diaryMaterial 不重复：那一轮会跳过这里。
+// 日记不是事实来源，只能当她自己的"自述背景"，不能反过来当证据。
+export const DIARY_FIXED_MAX_PER_DAY = 2000;
+export async function recentDiary(store, { now = Date.now(), maxCharsPerDay = DIARY_FIXED_MAX_PER_DAY } = {}) {
   if (!store?.listDiaries || !store?.readDiary) return [];
+  const today = dayKey(now);
+  const yesterday = dayKey(now - 86_400_000);
   try {
     const pendingDay = store.memory?.journal?.pending?.day ?? null;
     const rows = (await store.listDiaries()).filter(row => row && !row.archived && row.day !== pendingDay);
-    const picked = rows.slice(-limit);
-    const out = [];
-    for (const row of picked) {
-      const got = await store.readDiary(row.id);
-      if (typeof got === 'string' && got.trim()) {
-        out.push({ id: row.id, day: row.day ?? row.date ?? null, content: got.slice(0, 400) });
+    const picked = [];
+    for (const target of [today, yesterday]) {
+      const sameDay = rows
+        .filter(row => (row.day ?? row.date) === target)
+        .sort((a, b) => toMs(a.updatedAt) - toMs(b.updatedAt));
+      if (sameDay.length === 0) continue;
+      const parts = [];
+      let chars = 0;
+      const ids = [];
+      for (const row of sameDay) {
+        let body = null;
+        try { body = await store.readDiary(row.id); } catch { body = null; }
+        if (typeof body !== 'string' || !body.trim()) continue;
+        if (chars >= maxCharsPerDay) break;
+        const room = maxCharsPerDay - chars;
+        const slice = body.slice(0, room);
+        parts.push(slice);
+        chars += slice.length;
+        ids.push(row.id);
       }
+      if (parts.length === 0) continue;
+      picked.push({
+        day: target,
+        label: target === today ? '今天' : '昨天',
+        ids,
+        idsCount: ids.length,
+        chars,
+        truncated: chars >= maxCharsPerDay,
+        content: parts.join('\n')
+      });
     }
-    return out;
+    // 今天在前、昨天在后
+    return picked;
   } catch {
     return [];
   }
+}
+
+// P3：动作回合的"手头状态"。只收集事实，不在这里决定要不要给——
+// 具体给哪几块由决策层按"这一轮可用工具"过滤（做什么注入什么）。
+//   alarms        现有闹钟（她能看到自己排过什么，避免重复登记）
+//   diary         今天这篇日记的 id / 字数 / 最后写入时间（null = 今天还没写）
+//   watching      还没看完的视频（工具 + 读到哪）
+//   recentActions 最近 5 步动作（同工具同对象已合并，带尝试次数）
+export async function snapshotRoundState(store, event, timeZone = '') {
+  const out = {};
+  const at = Number(event?.at) || Date.now();
+
+  try {
+    if (typeof store.readAlarms === 'function') {
+      const state = await store.readAlarms();
+      const items = Array.isArray(state?.items) ? state.items : [];
+      if (items.length > 0) {
+        out.alarms = items.slice(0, 10).map(item => ({ time: String(item.time ?? ''), label: String(item.label ?? '') }));
+        out.alarmCount = items.length;
+      }
+    }
+  } catch { /* 读不到闹钟不影响决策 */ }
+
+  try {
+    if (typeof store.listDiaries === 'function') {
+      const today = dayKey(at);
+      const rows = (await store.listDiaries()).filter(row => row && !row.archived);
+      const row = rows.find(item => item.day === today) ?? null;
+      if (row) {
+        const body = typeof store.readDiary === 'function' ? await store.readDiary(row.id) : null;
+        out.diary = { id: row.id, chars: typeof body === 'string' ? body.length : null, at: Number(row.updatedAt) || null };
+      } else {
+        out.diary = null;
+      }
+    }
+  } catch { /* 日记状态读不到不影响决策 */ }
+
+  try {
+    const observations = (store.memory?.memories ?? [])
+      .filter(row => row?.source?.level === 'observation' && row?.progress && row.progress.done !== true)
+      .sort((a, b) => (Number(b.progress?.lastAt) || 0) - (Number(a.progress?.lastAt) || 0));
+    const watching = observations[0];
+    if (watching) {
+      out.watching = {
+        title: String(watching.title ?? '').slice(0, 40),
+        tool: String(watching.progress?.tool ?? ''),
+        nextFrom: Number.isFinite(Number(watching.progress?.nextFrom)) ? Number(watching.progress.nextFrom) : null
+      };
+    }
+  } catch { /* 观看进度读不到不影响决策 */ }
+
+  try {
+    const acts = (store.memory?.memories ?? [])
+      .filter(row => row?.source?.level === 'action-result')
+      .sort((a, b) => (Number(b.occurredAt) || 0) - (Number(a.occurredAt) || 0));
+    const seen = new Set();
+    const picked = [];
+    for (const row of acts) {
+      const key = [row.source?.tool ?? '', row.source?.target ?? '', row.source?.ok === true ? 'ok' : 'fail', row.source?.reasonCode ?? ''].join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      picked.push({
+        tool: row.source?.tool ?? null,
+        target: row.source?.target ?? null,
+        ok: row.source?.ok === true,
+        count: Number(row.source?.repeatCount) || 1,
+        at: Number(row.occurredAt) || null
+      });
+      if (picked.length >= 5) break;
+    }
+    if (picked.length > 0) out.recentActions = picked;
+  } catch { /* 动作流水读不到不影响决策 */ }
+
+  return out;
+}
+
+// P3：写日记那一轮的素材。只在她"真的要写日记"时才有值：
+//   a) 这一轮是被"写日记"的闹钟叫醒的；或
+//   b) 她刚调过 diary.write（同一轮继续接着写）。
+// 素材窗口是"上一篇日记写入时间 → 现在"，严格连续，不设条数上限；
+// 另外附前两篇日记全文、按衰减召回的相关记忆（字符阀 3000）、今天是否写过。
+export const DIARY_MATERIAL_RECALL_CHARS = 3000;
+const toMs = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  const parsed = Date.parse(String(value ?? ''));
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+export async function snapshotDiaryMaterial(store, event, { now = Date.now(), timeZone = '' } = {}) {
+  // 触发判定
+  const reason = String(event?.payload?.reason ?? '');
+  const alarmHit = reason.includes('日记');
+  const memory = store?.memory ?? {};
+  const recentWrite = (memory.memories ?? []).some(row =>
+    row?.source?.level === 'action-result'
+    && row?.source?.tool === 'diary.write'
+    && Number(row?.occurredAt ?? 0) >= now - 15 * 60_000
+  );
+  if (!alarmHit && !recentWrite) return null;
+
+  const today = dayKey(now);
+  let diaries = [];
+  try {
+    diaries = (await store.listDiaries()).filter(row => row && !row.archived);
+  } catch { diaries = []; }
+
+  // 窗口起点：**昨天写的最后一篇日记**的写入时间（不是"最近一篇"）。
+  // 为什么：如果今天早上已经写过一篇，从"最近一篇"起算就会把今天早上的事漏掉；
+  // 而你要的是"昨天最后一篇 → 现在"的连续区间，允许包含今天已写过的内容。
+  const DAY_MS_LOCAL = 86_400_000;
+  const yesterdayKey = dayKey(now - DAY_MS_LOCAL);
+  const beforeToday = diaries.filter(row => String(row.day ?? '') < today);
+  const pastTimes = beforeToday.map(row => toMs(row.updatedAt)).filter(Boolean);
+  const lastAt = pastTimes.length > 0 ? Math.max(...pastTimes) : now - 2 * DAY_MS_LOCAL;
+  const from = Math.min(lastAt, now);
+
+  // 今天的日记状态
+  const todayRow = diaries.find(row => row.day === today) ?? null;
+  let todayWritten = null;
+  if (todayRow) {
+    let chars = null;
+    try {
+      const body = await store.readDiary(todayRow.id);
+      chars = typeof body === 'string' ? body.length : null;
+    } catch { chars = null; }
+    todayWritten = { id: todayRow.id, chars, at: toMs(todayRow.updatedAt) || null };
+  }
+
+  // 前两天日记：昨天和前天，各有几篇就给几篇，**全文注入、不卡字符上限**（不是"最近两篇"）
+  const dayBeforeKey = dayKey(now - 2 * DAY_MS_LOCAL);
+  const prevRows = diaries
+    .filter(row => row.day === yesterdayKey || row.day === dayBeforeKey)
+    .sort((a, b) => toMs(b.updatedAt) - toMs(a.updatedAt));
+  const previousDiaries = [];
+  for (const row of prevRows) {
+    try {
+      const body = await store.readDiary(row.id);
+      if (typeof body === 'string' && body.trim()) {
+        previousDiaries.push({ id: row.id, day: row.day, text: body });
+      }
+    } catch { /* 读不到就跳过 */ }
+  }
+
+  // 窗口内的记录：对话 / 她说的话 / 沉默 / 工具动作 / 经历卡 / 新记忆
+  const records = [];
+  const push = (at, kind, text) => {
+    const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+    if (!value) return;
+    records.push({ at: Number(at) || 0, kind, text: value.slice(0, 160) });
+  };
+  for (const row of memory.episodes ?? []) {
+    if ((Number(row?.at) || 0) < from) continue;
+    if (row.kind === 'turn') push(row.at, '对话', `${row.userText || '（她主动开口）'} / ${row.selfText || '（没有回复）'}`);
+    else if (row.kind === 'decision') push(row.at, '沉默', row.content || row.title);
+  }
+  for (const row of memory.memories ?? []) {
+    const at = Number(row?.occurredAt) || 0;
+    if (at < from) continue;
+    if (row.source?.level === 'action-result') {
+      if (row.source?.tool === 'diary.write') continue;
+      push(at, '动作', row.content || row.title);
+    } else if (row.source?.level === 'silence') {
+      push(at, '沉默', row.content || row.title);
+    } else if (row.kind === 'fact' && row.layer !== 'preference') {
+      push(at, '记事', `${row.title}：${String(row.content ?? '').slice(0, 100)}`);
+    }
+  }
+  records.sort((a, b) => a.at - b.at);
+
+  // 衰减召回：用窗口里的话题当检索词；字符阀 3000，超出的只报"还有 N 条"。
+  // 写日记过程中她可以反复用 history.query 继续翻（不重新注入、不重跑本流程）。
+  const query = records.map(item => item.text).join(' ').slice(0, 400);
+  let recallItems = [];
+  let recallRemaining = 0;
+  if (query) {
+    try {
+      const got = recallMemories(memory, { query, now, limit: 12 });
+      const items = Array.isArray(got?.items) ? got.items : [];
+      let used = 0;
+      for (const item of items) {
+        const line = `${item.title ?? ''}：${String(item.excerpt ?? item.content ?? '').slice(0, 200)}`;
+        if (used + line.length > DIARY_MATERIAL_RECALL_CHARS && recallItems.length > 0) {
+          recallRemaining += 1;
+          continue;
+        }
+        used += line.length;
+        recallItems.push({ id: item.id, line });
+      }
+    } catch { recallItems = []; }
+  }
+
+  return {
+    from,
+    to: now,
+    todayWritten,
+    previousDiaries,
+    records: records.slice(0, 400),
+    recordsTotal: records.length,
+    recall: recallItems,
+    recallRemaining,
+    // 给她的提示：被接掉的往事可以自己继续查，不用重新走一遍写日记流程。
+    recallHint: recallRemaining > 0
+      ? `另有 ${recallRemaining} 条相关往事没展开，写的过程中可以调 history.query 继续查`
+      : null,
+    chars: records.reduce((sum, item) => sum + item.text.length + 20, 0)
+  };
+}
+
+// P3：动作回合的"联想召回"——用她手头的事、正在看的东西、最近一次动作当检索词，
+// 跟主召回分开算，预算 1000 字符；其中挑一条相关度最低的标 weak，给她一点发散空间。
+export const ASSOCIATE_RECALL_CHARS = 1000;
+export async function associateRecall(store, event, recall, { now = Date.now() } = {}) {
+  if (!event || (event.type !== 'tick' && event.type !== 'self-turn')) return null;
+  const memories = store?.memory?.memories ?? [];
+  const parts = [];
+
+  try {
+    for (const loop of collectOpenLoops(store.memory, { now, limit: 3 })) {
+      const value = String(loop.content || loop.title || '').trim();
+      if (value) parts.push(value);
+    }
+  } catch { /* 读不到计划不影响 */ }
+
+  try {
+    const watching = memories
+      .filter(row => row?.source?.level === 'observation' && row?.progress && row.progress.done !== true)
+      .sort((a, b) => (Number(b.progress?.lastAt) || 0) - (Number(a.progress?.lastAt) || 0))[0];
+    if (watching?.title) parts.push(String(watching.title));
+  } catch { /* 读不到观看进度不影响 */ }
+
+  try {
+    const lastAct = memories
+      .filter(row => row?.source?.level === 'action-result')
+      .sort((a, b) => (Number(b.occurredAt) || 0) - (Number(a.occurredAt) || 0))[0];
+    if (lastAct?.content) parts.push(String(lastAct.content));
+  } catch { /* 读不到动作流水不影响 */ }
+
+  // 日记固定块也参与联想：她昨天/今天写过的东西，能牵出相关的往事。
+  try {
+    const diaries = await (typeof store.listDiaries === 'function' ? store.listDiaries() : Promise.resolve([]));
+    const today = dayKey(now);
+    const yesterday = dayKey(now - 86_400_000);
+    const recent = (Array.isArray(diaries) ? diaries : [])
+      .filter(row => row && !row.archived && (row.day === today || row.day === yesterday))
+      .sort((a, b) => toMs(b.updatedAt) - toMs(a.updatedAt))
+      .slice(0, 2);
+    for (const row of recent) {
+      try {
+        const body = await store.readDiary(row.id);
+        if (typeof body === 'string' && body.trim()) parts.push(body.slice(0, 120));
+      } catch { /* 读不到日记不影响 */ }
+    }
+  } catch { /* 没有日记不影响联想 */ }
+
+  const query = parts.join(' ').trim().slice(0, 240);
+  if (!query) return null;
+
+  let got = null;
+  try {
+    got = recallMemories(memories, query, { now, drives: store.behavior });
+  } catch { return null; }
+  const seen = new Set((Array.isArray(recall?.items) ? recall.items : []).map(item => item.id));
+  const items = [];
+  let used = 0;
+  for (const item of Array.isArray(got?.items) ? got.items : []) {
+    if (!item || seen.has(item.id)) continue;
+    const line = `${String(item.title ?? '')}：${String(item.excerpt ?? item.content ?? '').slice(0, 120)}`;
+    if (items.length > 0 && used + line.length > ASSOCIATE_RECALL_CHARS) break;
+    used += line.length;
+    items.push({ id: item.id, line, score: Number(item.score) || 0 });
+  }
+  if (items.length === 0) return null;
+
+  // 最弱的那条当"探索项"：只在条数够时标，避免把唯一一条说成"只是沾边"。
+  let weakId = null;
+  if (items.length >= 3) {
+    weakId = items.slice().sort((a, b) => a.score - b.score)[0].id;
+  }
+  return {
+    query,
+    chars: used,
+    items: items.map(item => ({ text: item.line, weak: item.id === weakId }))
+  };
 }
 
 // 把一次“用户消息 → 我的回复 → 回执”压成一张经历卡；experience 仍是原文真源。
@@ -326,6 +898,11 @@ export function createCycle({
   association = null,
   personality = false,
   recallMode = 'legacy',
+  recallRouter = false,
+  memoryBridge = null,
+  memoryMode = 'legacy',
+  proactiveOwner = null,
+  focusProvider = null,
   logger = console
 } = {}) {
   if (!store) throw new Error('createCycle: 缺少 store');
@@ -373,6 +950,11 @@ export function createCycle({
       stages: {}
     };
 
+    if (proactiveOwner === 'a' && (event.type === 'tick' || event.type === 'self-turn')) {
+      trace.stages.proactive = { skipped: 'a-owner' };
+      return { trace, intent: null, skipped: 'a-owner' };
+    }
+
     if (event.type === 'tool-result') return runOutcome(event, trace);
 
     // R8：惰性节律衰减；同一时间戳重复调用是 no-op。
@@ -393,9 +975,23 @@ export function createCycle({
     });
 
     trace.stages.perceive = { type: event.type, actor: event.actor?.kind ?? 'unknown' };
+    // B0：工具结果排出来的后续回合要能和"闹钟到点"分开，否则动作回合的召回率算不出来。
+    if (event.type === 'tick' && typeof event.payload?.source === 'string') {
+      trace.stages.perceive.source = event.payload.source;
+    }
+    const originOfEvent = event.payload?.origin;
+    if (originOfEvent && typeof originOfEvent === 'object') {
+      trace.stages.perceive.origin = {
+        correlationId: typeof originOfEvent.correlationId === 'string' ? originOfEvent.correlationId : null,
+        tool: typeof originOfEvent.tool === 'string' ? originOfEvent.tool : null,
+        ok: originOfEvent.ok === true
+      };
+    }
     const care = await resolveCare(event);
     if (care.length > 0) trace.stages.perceive.care = care;
-    const encoded = encodeEvent(event, { state: store.memory, now: event.at, timeZone, capacity });
+    const encoded = memoryMode === 'b'
+      ? { created: [], corrected: [] }
+      : encodeEvent(event, { state: store.memory, now: event.at, timeZone, capacity });
     if (encoded.created.length > 0 || encoded.corrected.length > 0) {
       await store.saveMemory(() => undefined);
       trace.stages.perceive.encoded = encoded.created.length;
@@ -410,6 +1006,7 @@ export function createCycle({
       if (linked?.ok) trace.stages.perceive.association = 'co-experience';
     }
     const query = queryOf(event, store.memory.memories, event.at);
+    const qSource = querySourceOf(event, store.memory.memories, event.at);
     const contextText = recallMode === 'p4'
       ? recentEpisodes(store.memory, { k: 4 })
         .map(row => String(row.userText ?? '').trim())
@@ -417,12 +1014,52 @@ export function createCycle({
         .slice(-3)
         .join(' ')
       : '';
+    const bRouter = memoryMode === 'b' && recallRouter
+      ? recallForIntent([], query, { now: event.at, drives: store.behavior, intent: event?.payload?.recallIntent })
+      : null;
     const recall =
-      query === ''
-        ? emptyRecall()
+      query === '' || memoryMode === 'b'
+        ? (bRouter?.mode === 'verbatim' ? bRouter : emptyRecall())
         : recallMode === 'p4'
-          ? recallP4(store.memory.memories, query, { now: event.at, drives: store.behavior, contextText })
+          ? (recallRouter
+            ? recallForIntent(store.memory.memories, query, {
+                now: event.at,
+                drives: store.behavior,
+                intent: event?.payload?.recallIntent
+              })
+            : recallP4(store.memory.memories, query, { now: event.at, drives: store.behavior, contextText }))
           : recallMemories(store.memory.memories, query, { now: event.at, drives: store.behavior });
+    // 批次 1：把 B 里导入的长期记忆并进普通对话召回（只读，不改旧 memory.json）。
+    if (memoryBridge && typeof memoryBridge.recall === 'function' && query) {
+      const bItems = memoryBridge.recall(query, { now: event.at, limit: 3 });
+      if (bItems.length) {
+        recall.items = [...(recall.items ?? []), ...bItems];
+        recall.bMemory = bItems.length;
+      }
+    }
+    // 原话类问题：不注入记忆，直接去经历层查这条原话并逐字读回。
+    if (recallRouter && recall?.mode === 'verbatim') {
+      try {
+        // 排除当前这条提问本身，只在"更早的记录"里找原话。
+        const source = memoryBridge ? memoryBridge.records() : await store.readExperience();
+        const records = source.filter(
+          record => String(record?.event?.id ?? '') !== String(event.id ?? '')
+            && Number(record?.event?.at) < Number(event.at)
+        );
+        const keyword = recall.plan?.query?.keyword ?? query;
+        const found = queryHistory(records, { keyword, limit: 3, scope: 'chat' }, { now: event.at });
+        const ref = found.result?.items?.[0]?.ref;
+        const read = ref ? queryHistory(records, { ref }, { now: event.at }).result : null;
+        recall.history = {
+          keyword,
+          found: found.result?.items ?? [],
+          verbatim: read?.ok === true ? read.item : null,
+          ...(read && read.ok !== true ? { error: read.error?.code ?? null } : {})
+        };
+      } catch (error) {
+        recall.history = { keyword: recall.plan?.query?.keyword ?? query, error: 'history-query-failed' };
+      }
+    }
     // K-1 召回审计：每次执行的召回留一行（有上限，不无限增长）。
     // 用途：算僵尸率（活跃且长期零次出现）/ 引用率 / 槽位填充率。
     if (query !== '' && Array.isArray(recall?.items)) {
@@ -443,6 +1080,8 @@ export function createCycle({
     }
     trace.stages.recall = {
       executed: query !== '',
+      qSource,
+      qChars: query.length,
       mode: recall?.mode ?? 'legacy',
       items: recall.items.length,
       truncated: recall.truncated,
@@ -512,6 +1151,7 @@ export function createCycle({
     if (personality) {
       const evolved = deriveTraits({
         memories: store.memory.memories,
+        episodes: store.memory.episodes,
         personality: store.behavior.personality,
         now: event.at
       });
@@ -562,10 +1202,29 @@ export function createCycle({
     let decision;
     {
       const diary = await recentDiary(store, { limit: 2 });
-      const pendingSearch = Array.isArray(store.memory.pendingSearch?.results) ? store.memory.pendingSearch.results : [];
-      // 下一步该用的工具（搜完视频后把 bilibili.video 摆到手边，避免"搜到了却不知道拿它看"）
-      const nextTools = Array.isArray(store.memory.nextToolHints) ? store.memory.nextToolHints : [];
+      const pendingSearch = (Array.isArray(store.memory.pendingSearch?.results) ? store.memory.pendingSearch.results : [])
+        .map(row => (typeof row === 'string'
+          ? canonicalToolName(row)
+          : { ...row, ...(row?.tool ? { tool: canonicalToolName(row.tool) } : {}) }));
+      // 下一步该用的工具（搜完视频后把 bili.audience 摆到手边，避免"搜到了却不知道拿它看"）
+      const nextTools = (Array.isArray(store.memory.nextToolHints) ? store.memory.nextToolHints : [])
+        .map(row => (typeof row === 'string' ? canonicalToolName(row) : row));
       const skills = typeof store.readSkills === 'function' ? await store.readSkills() : null;
+      // P3：把"手头状态"整理好一起交给决策层（它会按可用工具过滤）。
+      const roundState = await snapshotRoundState(store, event, timeZone);
+      // P3：动作回合的联想召回（和主召回分开，预算 1000）。
+      const associated = await associateRecall(store, event, recall, { now: event.at });
+      // P3：写日记那一轮，额外准备"当日素材"（只在真的要写日记时有值）。
+      const diaryMaterial = await snapshotDiaryMaterial(store, event, { now: event.at, timeZone });
+      // 约定与偏好：她自己维护的两份清单，每轮主动注入（不走检索）。
+      let ownerLists = null;
+      try {
+        const lists = readOwnerLists(store.root);
+        ownerLists = {
+          rules: lists.rules.items.map(row => String(row.text ?? '')).filter(Boolean),
+          preferences: lists.preferences.items.map(row => String(row.text ?? '')).filter(Boolean)
+        };
+      } catch { ownerLists = null; }
       decision = await decide({
         event,
         recall,
@@ -573,7 +1232,10 @@ export function createCycle({
         affect,
         drives,
         self: store.self,
-        memories: store.memory.memories,
+        focus: (typeof focusProvider === 'function' ? focusProvider() : store.memory?.focus) ?? null,
+        memories: memoryMode === 'b' && typeof memoryBridge?.recentObservations === 'function'
+          ? [...memoryBridge.recentObservations({ limit: 5 }), ...store.memory.memories]
+          : store.memory.memories,
         activities: store.memory.activity,
         episodes: store.memory.episodes,
         recent: recentEpisodes(store.memory, { k: 12 }),
@@ -588,7 +1250,12 @@ export function createCycle({
         due,
         skills,
         pendingSearch,
-        nextTools
+        nextTools,
+        roundState,
+        diaryMaterial,
+        ownerLists,
+        evolvedPersona: await readEvolved(store.root).then(s => s.entries).catch(() => []),
+        associatedRecall: associated
       });
       // 搜索结果/下一步工具只活一轮：这一轮用完就清掉。
       if (pendingSearch.length > 0 || nextTools.length > 0) {
@@ -660,6 +1327,20 @@ export function createCycle({
         });
       }
       await store.saveMemory(memory => { memory.pendingSearch = pending; });
+      // 2026-11-30 修：搜索/查参数的回合原来直接 return，不落经历卡，
+      // 于是用户那句话从没进过 episodes，也永远抽不成记忆。
+      if (event.type === 'owner-message' || event.type === 'tick') {
+        const searchCard = appendEpisode(store.memory, {
+          id: `ep-dec-${event.id}`,
+          kind: 'decision',
+          at: event.at,
+          userText: event.type === 'owner-message' ? String(event.payload?.text ?? '') : '',
+          content: `先${decision.action === 'search' ? '搜工具' : '查参数'}：${String(decision.reason ?? '').slice(0, 180)}`,
+          eventIds: [event.id]
+        });
+        await store.saveMemory(() => undefined);
+        if (searchCard) reflection?.enqueue?.(searchCard);
+      }
       const followEvent = {
         id: `self-${event.id}-${randomUUID()}`,
         type: 'tick',
@@ -669,6 +1350,10 @@ export function createCycle({
           source: 'self',
           allowBrowse: true,
           reason: decision.action === 'search' ? '搜完了，看看手边有没有合适的工具' : '参数查到了，看看要不要用',
+          // 把"为什么搜"原样带过去；否则后续回合会忘记用户到底问了什么。
+          ...(event.type === 'owner-message'
+            ? { trigger: { kind: 'owner-message', text: String(event.payload?.text ?? '').slice(0, 500) } }
+            : {}),
           ...(capabilitiesOf(event) ? { capabilities: capabilitiesOf(event) } : {})
         }
       };
@@ -738,6 +1423,7 @@ export function createCycle({
             text: String(sendIntent.text ?? '').slice(0, 120)
           });
           await onIntent(sendIntent);
+          await recordSpeechOut(store, event, sendIntent, clock);
           // send 的回执也要登记，否则每轮都会多一条"无主回执"噪声。
           const sendEntry = {
             actionId: `act-${sendIntent.intentId}`,
@@ -774,7 +1460,7 @@ export function createCycle({
 
     if (!decision?.intent) {
       if (event.type === 'owner-message' || event.type === 'tick') {
-        appendEpisode(store.memory, {
+        const decisionCard = appendEpisode(store.memory, {
           id: `ep-dec-${event.id}`,
           kind: 'decision',
           at: event.at,
@@ -783,6 +1469,8 @@ export function createCycle({
           eventIds: [event.id]
         });
         await store.saveMemory(() => undefined);
+        // 她"选择不说话"的理由，也是倾向证据。
+        if (decisionCard) reflection?.enqueue?.(decisionCard);
       }
       await store.appendActivity({
         at: clock(),
@@ -790,6 +1478,11 @@ export function createCycle({
         eventId: event.id,
         reason: decision?.reason ?? 'no-intent'
       });
+      // 沉默也留一行台账：回答“那天为什么一句话没说”。
+      await recordSpeechBlocked(store, event, decision?.reason ?? 'no-intent', clock);
+      // P1（2026-11-30）：沉默不再写长期记忆。
+      // 原因已经落在 decision episode（appendEpisode 在上方）与 speech-blocked 台账里，
+      // 而 92 条沉默记忆实测 recallCount 全为 0、injectCount 一条没有——留着只占召回池。
       return { trace, intent: null };
     }
 
@@ -828,16 +1521,31 @@ export function createCycle({
       }
       const plan = planMemoryInput(intent, event);
       if (plan) {
-        await store.saveMemory(memory => {
-          addMemory(memory, plan, { now: intent.at, capacity, timeZone });
-        });
-        await store.appendActivity({
-          at: intent.at,
-          kind: 'plan-recorded',
-          eventId: event.id,
-          wakeAt: intent.wakeAt,
-          reason: String(intent.reason ?? '').slice(0, 120)
-        });
+        // 同一件事没办完又排一次 → 更新那条（不新建），避免"三条按兵不动"。
+        const merged = upsertSelfPlan(store.memory, plan, { now: intent.at });
+        if (merged) {
+          await store.saveMemory(() => undefined);
+          await store.appendActivity({
+            at: intent.at,
+            kind: 'plan-updated',
+            eventId: event.id,
+            memoryId: merged.row.id,
+            wakeAt: intent.wakeAt,
+            mergedCount: merged.count,
+            similarity: merged.similarity
+          });
+        } else {
+          if (memoryMode !== 'b') await store.saveMemory(memory => {
+            addMemory(memory, plan, { now: intent.at, capacity, timeZone });
+          });
+          await store.appendActivity({
+            at: intent.at,
+            kind: 'plan-recorded',
+            eventId: event.id,
+            wakeAt: intent.wakeAt,
+            reason: String(intent.reason ?? '').slice(0, 120)
+          });
+        }
       }
     }
     // 主动关心也受阈值约束：模型或默认策略都不能绕过“太弱的旧事不提”。
@@ -981,6 +1689,8 @@ export function createCycle({
     if (typeof onIntent === 'function') {
       try {
         await onIntent(intent);
+        if (intent.type === 'send') await recordSpeechOut(store, event, intent, clock);
+        else if (intent.type === 'invoke') await recordToolCall(store, event, intent, clock);
       } catch (error) {
         logger?.error?.('[cognition] 意图投递失败', { intentId: intent.intentId, error: error?.message });
       }
@@ -995,46 +1705,37 @@ export function createCycle({
     const feedback = classifyDelayedFeedback(text);
     if (!feedback) return null;
     const cutoff = event.at - 72 * 60 * 60 * 1000;
-    const actions = (store.memory.memories ?? [])
-      .filter(
-        row =>
-          row?.kind === 'action' &&
-          row?.source?.intentType === 'send' &&
-          typeof row?.source?.actionId === 'string' &&
-          Number(row.occurredAt) >= cutoff
-      )
-      .sort((a, b) => Number(b.occurredAt) - Number(a.occurredAt));
-    const action = actions[0];
+    const action = latestSendAction(store.memory, cutoff);
     if (!action) return null;
-    const key = feedbackKey(action.source.actionId, event.id, text);
+    const key = feedbackKey(action.actionId, event.id, text);
     const digest = textHash(text);
     const seen = Array.isArray(store.memory.feedbackEvidence) ? store.memory.feedbackEvidence : [];
     if (seen.some(entry => (typeof entry === 'string' ? entry : entry?.key) === key)) {
-      return { type: feedback.type, actionId: action.source.actionId, duplicate: true };
+      return { type: feedback.type, actionId: action.actionId, duplicate: true };
     }
     // 同一行动下文字完全相同的独立消息：仍算真实交流，但权重减半，避免机械重复抬高兴趣。
-    const repeated = seen.filter(entry => typeof entry === 'object' && entry?.actionId === action.source.actionId && entry?.textHash === digest);
+    const repeated = seen.filter(entry => typeof entry === 'object' && entry?.actionId === action.actionId && entry?.textHash === digest);
     const weight = repeated.length > 0 ? 0.5 : 1;
     await store.saveBehavior(behavior => {
       observeOutcome(behavior, {
         ok: feedback.type === 'explicit-positive',
-        topics: Array.isArray(action.source.topics) ? action.source.topics : [],
+        topics: Array.isArray(action.topics) ? action.topics : [],
         proactive: true,
         now: event.at,
         weight
       });
       // 只有“用户确实接住了这次主动关心”才算一点正向情绪；
       // unrelated / silence 不接——没接话不是否定，沉默更不是。
-      const careMood = careEvent({ actionId: action.source.actionId, at: event.at, label: feedback.type });
+      const careMood = careEvent({ actionId: action.actionId, at: event.at, label: feedback.type });
       if (careMood) behavior.affect = settle(behavior.affect, { now: event.at, events: [careMood] }).affect;
     });
     await store.saveMemory(memory => {
       const list = Array.isArray(memory.feedbackEvidence) ? memory.feedbackEvidence : (memory.feedbackEvidence = []);
       memory.feedbackEvidence = list
-        .concat([{ key, messageId: event.id, actionId: action.source.actionId, textHash: digest, type: feedback.type, at: event.at, weight }])
+        .concat([{ key, messageId: event.id, actionId: action.actionId, textHash: digest, type: feedback.type, at: event.at, weight }])
         .slice(-64);
-      // 反馈原文单独成卡：主体是助手自己，而不是用户画像。
-      addMemory(memory, {
+      // 反馈原文单独成卡：主体是她自己，而不是用户画像。
+      if (memoryMode !== 'b') addMemory(memory, {
         kind: 'feedback',
         layer: 'preference',
         title: `用户反馈：${feedback.type === 'explicit-positive' ? '肯定' : '否定'}`,
@@ -1045,7 +1746,7 @@ export function createCycle({
         source: {
           level: 'owner-feedback',
           messageId: event.id,
-          actionId: action.source.actionId,
+          actionId: action.actionId,
           feedbackType: feedback.type,
           subject: 'self'
         }
@@ -1055,14 +1756,14 @@ export function createCycle({
       at: event.at,
       kind: 'social-feedback',
       eventId: event.id,
-      actionId: action.source.actionId,
+      actionId: action.actionId,
       feedback: feedback.type,
       evidenceKey: key,
       messageId: event.id,
       textHash: digest,
       weight
     });
-    return { type: feedback.type, actionId: action.source.actionId, key, weight };
+    return { type: feedback.type, actionId: action.actionId, key, weight };
   }
 
   // 学习信号解析：主动关心之后，用户的下一条消息（或沉默超窗）给一次反馈。
@@ -1192,8 +1893,31 @@ export function createCycle({
         row => row?.correlationId !== correlationId
       );
     });
+    // 待办一结算就落日志；后面学习/提炼失败也不再把这条待办留在“未完成”。
+    if (typeof store.appendPendingResolved === 'function') {
+      try { await store.appendPendingResolved({ actionId, correlationId, outcome: 'resolved' }); } catch { /* 日志失败不影响结算 */ }
+    }
 
     const ok = payload.ok === true;
+    // B0：动作回合可归因——哪个工具、带回几条、为什么空。
+    const toolName = typeof entry.intent.tool === 'string' ? entry.intent.tool : null;
+    const observations = entry.intent.type === 'invoke' ? observationItems(payload).length : 0;
+    const reasonCode = emptyResultCode(payload, entry.intent, observations);
+    // 合并键里的"目标"：同一视频的连续空返回才合并，不同视频要各记一条。
+    const mergeTarget = typeof entry.intent.args?.bvid === 'string' && entry.intent.args.bvid.trim()
+      ? entry.intent.args.bvid.trim().slice(0, 32)
+      : null;
+    trace.stages.outcome = {
+      ...trace.stages.outcome,
+      matched: true,
+      actionId,
+      tool: toolName,
+      intentType: entry.intent.type,
+      intentId: entry.intent.intentId ?? null,
+      observations,
+      ...(reasonCode ? { reasonCode } : {})
+    };
+
     // 工具使用印象：invoke 成功后记一笔（用途快照 + 次数），注入时优先出现。
     if (ok && entry.intent.type === 'invoke' && typeof store.saveSkills === 'function') {
       try {
@@ -1204,18 +1928,65 @@ export function createCycle({
           purpose: found?.description ?? '',
           now: event.at
         }));
-        // 搜完视频后，下一步通常是"点开看"：把 bilibili.video 摆到下一轮手边。
-        if (entry.intent.tool === 'bilibili.discover') {
-          await store.saveMemory(memory => { memory.nextToolHints = ['bilibili.video']; });
+        // 下一步提示：只给"真实存在且下一步真的会用到"的工具，别写死成只有一个。
+        // 2026-11-25 修：原来 discover 只给 bili.audience，subtitles/watch 永远不在手边，
+        // 她把"字幕工具在手边"记成空话；无字幕的视频也就永远没人去转写。
+        if (entry.intent.tool === 'bili.discover') {
+          await store.saveMemory(memory => {
+            memory.nextToolHints = ['bili.audience', 'bili.watch'];
+          });
+        } else if (entry.intent.tool === 'bili.audience') {
+          await store.saveMemory(memory => {
+            memory.nextToolHints = ['bili.watch', 'bili.watch'];
+          });
+        } else if (entry.intent.tool === 'bili.watch') {
+          // 字幕拿到或拿空，都可以接着"听"：没字幕正是 watch 的用武之地。
+          await store.saveMemory(memory => {
+            memory.nextToolHints = ['bili.watch'];
+          });
         }
       } catch { /* 使用印象/下一步提示失败不影响回执处理 */ }
     }
     const existing = store.memory.memories.find(
       row => row?.source?.correlationId === correlationId && row?.source?.level === 'action-result'
     );
+    // P2：同一工具 + 同一对象 + 同一结果（成功/失败）+ 同一原因，30 分钟内合并并累加次数。
+    // 不同对象（不同视频）各记一条；成功且带回内容的走观察合并，不走这里。
+    const REPEAT_WINDOW_MS = 30 * 60_000;
+    const repeatable = entry.intent.type === 'invoke' && (observations === 0 || !ok);
+    const repeatOf = repeatable
+      ? store.memory.memories.find(row =>
+          row?.source?.level === 'action-result'
+          && (row?.source?.tool ?? null) === toolName
+          && (row?.source?.ok ?? null) === ok
+          && (row?.source?.reasonCode ?? null) === reasonCode
+          && (row?.source?.target ?? null) === mergeTarget
+          && Number(row?.occurredAt ?? 0) >= event.at - REPEAT_WINDOW_MS
+        )
+      : null;
+    if (memoryMode === 'b' && entry.intent.type === 'invoke' && ok && observationItemsPresent(payload) && typeof memoryBridge?.observe === 'function') {
+      try {
+        const data = observationInput(payload, event, correlationId, entry.intent);
+        memoryBridge.observe({ title: data.title, text: data.content, eventId: event.id, at: event.at });
+      } catch { /* B 观察写入失败不阻断回执结算 */ }
+    }
     const result = existing
       ? { ok: true, id: existing.id, row: existing, duplicate: true }
-      : entry.intent.type === 'invoke' && ok && observationItemsPresent(payload)
+      : repeatOf
+        ? (() => {
+            repeatOf.source.repeatCount = Number(repeatOf.source.repeatCount ?? 1) + 1;
+            repeatOf.source.lastAt = event.at;
+            repeatOf.occurredAt = event.at;
+            repeatOf.updatedAt = event.at;
+            const wording = actionMemoryWording({
+              intent: entry.intent, toolName, ok, observations, reasonCode, payload, mergeTarget,
+              count: repeatOf.source.repeatCount
+            });
+            repeatOf.title = wording.title;
+            repeatOf.content = wording.content;
+            return { ok: true, id: repeatOf.id, row: repeatOf, duplicate: true, mergedRepeat: true };
+          })()
+        : memoryMode !== 'b' && entry.intent.type === 'invoke' && ok && observationItemsPresent(payload)
         ? (() => {
             // 同一个 bvid 的再次读取 → 合并进原记录（记 sections / progress / done），不再开新行。
             const observationData = observationInput(payload, event, correlationId, entry.intent);
@@ -1223,21 +1994,15 @@ export function createCycle({
             return mergedObservation
               ?? addMemory(store.memory, observationData, { now: event.at, capacity, timeZone });
           })()
-        : addMemory(
+        : memoryMode === 'b' ? { ok: true, id: null, row: null, mergedRepeat: true, bOnly: true } : addMemory(
             store.memory,
             {
               kind: 'action',
               layer: 'episodic',
-              title:
-                entry.intent.type === 'send'
-                  ? '执行发送'
-                  : entry.intent.type === 'wake'
-                    ? '安排唤醒'
-                    : `执行${entry.intent.type}`,
-              content:
-                entry.intent.type === 'send'
-                  ? `我对用户说：${String(entry.intent.text ?? '').slice(0, 500)}\n发送结果：${resultSummary(payload)}`
-                  : resultSummary(payload),
+              ...(() => {
+                const wording = actionMemoryWording({ intent: entry.intent, toolName, ok, observations, reasonCode, payload, mergeTarget, ownerLabel: store.self?.settings?.ownerLabel ?? '用户' });
+                return { title: wording.title, content: wording.content };
+              })(),
               tags: entry.intent.type === 'send' ? ['行为', '对话'] : ['行为'],
               importance: ok ? 3 : 2,
               source: {
@@ -1248,6 +2013,11 @@ export function createCycle({
                 correlationId,
                 intentId: entry.intent.intentId,
                 intentType: entry.intent.type,
+                ...(toolName ? { tool: toolName } : {}),
+                observations,
+                ...(reasonCode ? { reasonCode } : {}),
+                ...(mergeTarget ? { target: mergeTarget } : {}),
+                ok,
                 topics: Array.isArray(entry.topics) ? entry.topics : [],
                 ...(entry.intent.type === 'send' ? { to: entry.intent.to ?? 'owner' } : {})
               },
@@ -1256,15 +2026,36 @@ export function createCycle({
             { now: event.at, capacity, timeZone }
           );
 
+    // P1（2026-11-30）：发送回执不再写长期记忆，但必须留一条轻量出站台账。
+    // 延迟社交反馈要把用户的下一条评价挂到具体 actionId 上（见 applyDelayedFeedback），
+    // 以前靠"最近一条 action+send 记忆"定位，那条记忆没了就得有个替代锚点。
+    // 台账只存运行态字段；正文在 experience/ 的 speech-out 里。
+    if (entry.intent.type === 'send') {
+      await store.saveMemory(memory => {
+        const list = Array.isArray(memory.sentLedger) ? memory.sentLedger : (memory.sentLedger = []);
+        memory.sentLedger = list
+          .concat([{
+            actionId,
+            correlationId,
+            at: event.at,
+            ok: ok === true,
+            topics: Array.isArray(entry.topics) ? entry.topics.slice(0, 8) : [],
+            cited: Array.isArray(entry.cited) ? entry.cited.slice(0, 8) : [],
+            ...(result?.id ? { memoryId: result.id } : {})
+          }])
+          .slice(-SENT_LEDGER_MAX);
+      });
+    }
+
     // 观察刚写进记忆：让提炼器把它压成一条可召回的短事实。
-    if (entry.intent.type === 'invoke' && ok && result?.row && typeof distiller?.enqueue === 'function') {
+    if (entry.intent.type === 'invoke' && ok && result?.row && !result.mergedRepeat && typeof distiller?.enqueue === 'function') {
       try { distiller.enqueue(result.row); } catch { /* 提炼失败不影响主流程 */ }
     }
 
     let episode = null;
     if (entry.intent.type === 'send') {
       episode = appendEpisode(store.memory, turnEpisodeOf(entry, event, payload));
-    } else if (entry.intent.type === 'invoke' && ok && result.ok) {
+    } else if (entry.intent.type === 'invoke' && ok && result?.ok && !result.mergedRepeat) {
       episode = appendEpisode(store.memory, {
         id: `ep-obs-${correlationId}`,
         kind: 'observation',
@@ -1276,9 +2067,11 @@ export function createCycle({
       });
     }
     if (episode) extractor?.enqueue(episode);
-    if (episode?.kind === 'turn') {
+    if (['turn', 'decision', 'observation'].includes(episode?.kind)) {
       reflection?.enqueue?.(episode);
     }
+    // P1 之后发送不再产生 owner 记忆，co-cite 没有可挂的锚点，这里自然跳过；
+    // 观察类仍通过 recordExperience 记共现，关联图不会断。
     if (association && result.ok) {
       const cited = Array.isArray(entry.cited) ? entry.cited : [];
       if (entry.intent.type === 'send' && cited.length > 0) {
@@ -1307,12 +2100,15 @@ export function createCycle({
       actionId,
       correlationId,
       feedback: feedbackOf(payload, ok),
-      ...(result.ok ? { memoryId: result.id } : { memoryError: result.error })
+      ...(result.ok
+        ? { memoryId: result.id }
+        : result.skipped
+          ? { memorySkipped: result.skipped, skipReason: result.reason ?? null }
+          : { memoryError: result.error })
     });
 
     // 工具结果回来就给她一轮：有内容要说"看到了什么"，没内容（无字幕/搜不到/失败）
     // 也要能说"没有/没成功"，不能因为她没带回观察就沉默。
-    const broughtBack = entry.intent.type === 'invoke' && ok ? observationItems(payload).length : 0;
     const shouldContinue = entry.intent.type === 'invoke';
     const originId = entry.event?.id ?? event.id;
     const lastQueued = continuationMarks.get(originId) ?? 0;
@@ -1333,6 +2129,7 @@ export function createCycle({
           source: 'self',
           allowBrowse: true,
           reason: '工具结果回来了',
+          origin: { correlationId, tool: toolName, intentType: entry.intent.type, ok, observations },
           ...(capabilitiesOf(event) ? { capabilities: capabilitiesOf(event) } : {})
         }
       };
@@ -1413,39 +2210,57 @@ export function createCycle({
     return buildCatalog(capabilitiesOf(event) ?? []);
   }
 
-  async function queueSelfTurn(reason = '内在状态变了', { capabilities = null } = {}) {
-    if (typeof enqueue !== 'function') return null;
+  async function queueSelfTurn(reason = '内在状态变了', { capabilities = null, recallCue = undefined, eventId = null } = {}) {
+    if (typeof enqueue !== 'function') return { accepted: false, duplicate: false, id: null, reason: 'no-enqueue' };
     const caps = Array.isArray(capabilities)
       ? capabilities
       : (typeof capabilitiesProvider === 'function' ? capabilitiesProvider() : null);
+    // recallCue 三态：undefined=不写该字段（旧事件回落 reason）；null=明确无线索（跳过检索）；字符串=标题线索
+    const hasCue = recallCue !== undefined;
+    const cue = typeof recallCue === 'string' ? recallCue.trim().slice(0, 200) : null;
     const followEvent = {
-      id: `self-${randomUUID()}`,
+      id: typeof eventId === 'string' && eventId ? eventId : `self-${randomUUID()}`,
       type: 'self-turn',
       at: clock(),
       actor: { kind: 'system' },
       payload: {
         source: 'self',
         reason,
+        ...(hasCue ? { recallCue: cue } : {}),
         ...(Array.isArray(caps) ? { capabilities: caps } : {})
       }
     };
+    const outcome = await enqueue(followEvent);
+    const accepted = !(outcome && (outcome.accepted === false || outcome.ok === false));
+    if (!accepted) {
+      return { accepted: false, duplicate: false, id: followEvent.id, reason: String(outcome?.reason ?? outcome?.error ?? 'enqueue-rejected') };
+    }
+    if (outcome && outcome.duplicate === true) {
+      return { accepted: true, duplicate: true, id: followEvent.id };
+    }
     selfChain += 1;
-    await enqueue(followEvent);
     await store.appendActivity({
       at: clock(),
       kind: 'self-turn-queued',
       selfEventId: followEvent.id,
       reason: 'internal-state',
       detail: String(reason).slice(0, 80),
+      ...(cue ? { recallCueChars: cue.length } : {}),
       chain: selfChain
     });
-    return followEvent.id;
+    return { accepted: true, duplicate: false, id: followEvent.id };
   }
 
   return {
     run,
+    useBMemory(bridge) {
+      memoryMode = 'b';
+      memoryBridge = bridge;
+      focusProvider = () => bridge.focusProjection();
+    },
     hydrate: hydratePending,
     pendingCount: () => pending.size,
+    registerPending: entry => { if (entry?.correlationId) pending.set(entry.correlationId, entry); },
     queueSelfTurn,
     reflectNow: () => reflection?.processNow?.() ?? null,
     stages: LOOP_STAGES

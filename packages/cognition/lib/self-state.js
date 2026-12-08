@@ -1,4 +1,5 @@
 // 自我状态原型 —— 实验代码，未接线到任何插件。
+import { normalizeOwnerLabel } from './state/owner-label.js';
 //
 // 设计笔记见 docs/cognition/ALGORITHM-RESEARCH.md。
 // 这里只实现纯数据 + 纯函数：不读 state、不写磁盘、不调模型、不依赖 ctx。
@@ -141,6 +142,8 @@ export function normalizeSelfState(raw = {}) {
   }
   return {
     version: SELF_STATE_VERSION,
+    // 界面设置（称呼等）：只影响提示词/记忆里的称呼，不改变 DSH 自身的显示名。
+    settings: { ownerLabel: normalizeOwnerLabel(raw.settings?.ownerLabel) },
     constitution: CONSTITUTION,
     traits,
     habits,

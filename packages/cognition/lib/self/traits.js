@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 // P7 可演化倾向：与受保护的 self.json 身份分开存放。
-// 只有“关于助手自己”的独立证据能形成倾向；用户偏好属于用户画像，不进入这里。
+// 只有“关于她自己”的独立证据能形成倾向；用户偏好属于用户画像，不进入这里。
 // 倾向按「主题@方面」表达；支持与反证分开计数，修订历史保留完整快照。
 
 export const TRAIT_LIMIT = 24;
@@ -208,8 +208,10 @@ function snapshotOf(item, { action = null, now = 0, restoredFrom = null } = {}) 
     statement: item.statement,
     confidence: item.confidence,
     status: item.status,
-    support: item.support.map(row => ({ ...row })),
-    counter: item.counter.map(row => ({ ...row })),
+    // 2026-11-30：history 不再复制整份 support/counter（单条 4KB 的主因），只记条数；
+    // 需要逐条证据时看当前条目或 archive/personality-history-*.jsonl。
+    supportCount: Array.isArray(item.support) ? item.support.length : 0,
+    counterCount: Array.isArray(item.counter) ? item.counter.length : 0,
     restoredFrom
   };
 }
@@ -235,7 +237,7 @@ function evidenceKey(memory) {
 function selfEvidence(memory) {
   if (!memory || ['archive', 'superseded'].includes(memory?.status)) return null;
   const source = memory.source ?? {};
-  // 用户自己的偏好/事实属于用户画像，不能直接变成助手人格。
+  // 用户自己的偏好/事实属于用户画像，不能直接变成她的人格。
   if (source.level === 'owner-message' || source.actor === 'owner') return null;
   if (memory.kind === 'insight') return null;
   if (memory.kind === 'feedback' && source.level === 'owner-feedback') {
@@ -246,7 +248,7 @@ function selfEvidence(memory) {
     if (!parsed) return null;
     return { ...parsed, text: memory.content ?? memory.title, memory, ...evidenceKey(memory) };
   }
-  // 助手自己的实际选择/表达：只接受明确带出自述的行为记忆，且必须能解析出主题。
+  // 她自己的实际选择/表达：只接受明确带出自述的行为记忆，且必须能解析出主题。
   if (memory.kind === 'action' && SELF_ACTION.test(`${memory.title ?? ''} ${memory.content ?? ''}`)) {
     const parsed = parseEvaluation(`${memory.title ?? ''} ${memory.content ?? ''}`);
     if (!parsed) return null;
@@ -261,10 +263,30 @@ function mergeEvidence(list, row, key) {
   return true;
 }
 
-export function deriveTraits({ memories = [], personality, now = Date.now() } = {}) {
+export function deriveTraits({ memories = [], episodes = [], personality, now = Date.now() } = {}) {
   const current = normalizePersonality(personality);
+  // 2026-12-01（D1）：P1 之后发送不再写 action 记忆，她的"自述选择"证据改从 turn episode 取。
+  // 只把"她真的说了什么"（selfText）转成同一形态的证据，语义门槛仍由 selfEvidence 决定。
+  const rows = [...memories];
+  for (const episode of Array.isArray(episodes) ? episodes : []) {
+    const selfText = String(episode?.selfText ?? '').trim();
+    if (!selfText) continue;
+    rows.push({
+      id: `episode:${episode.id}`,
+      kind: 'action',
+      title: selfText,
+      content: selfText,
+      occurredAt: Number(episode.at) || now,
+      // evidenceKey 用 experienceId/eventId 作为稳定来源，否则会全部塌缩成 legacy:unverified 而无法累计。
+      source: {
+        level: 'episode',
+        episodeId: String(episode.id),
+        experienceId: String(Array.isArray(episode.eventIds) ? episode.eventIds[0] ?? episode.id : episode.id)
+      }
+    });
+  }
   const groups = new Map();
-  for (const memory of memories) {
+  for (const memory of rows) {
     const evidence = selfEvidence(memory);
     if (!evidence) continue;
     if (!groups.has(evidence.label)) groups.set(evidence.label, []);
@@ -616,7 +638,7 @@ export function applyReflectionTendency(personality, candidate, { now = Date.now
       history: [...existing.history, { at: now, revision, action: 'contradicted', statement: existing.statement, confidence: nextConfidence, status, support, counter }].slice(-HISTORY_LIMIT)
     };
     items[items.indexOf(existing)] = updated;
-    return { personality: { ...data, items }, changed: true, item: updated, mergedInto };
+    return { personality: { ...data, items, revision: Number(data.revision || 0) + 1, updatedAt: now }, changed: true, item: updated, mergedInto };
   }
 
   if (existing) {
@@ -653,7 +675,7 @@ export function applyReflectionTendency(personality, candidate, { now = Date.now
       }].slice(-HISTORY_LIMIT)
     };
     items[items.indexOf(existing)] = updated;
-    return { personality: { ...data, items }, changed: true, item: updated, mergedInto };
+    return { personality: { ...data, items, revision: Number(data.revision || 0) + 1, updatedAt: now }, changed: true, item: updated, mergedInto };
   }
 
   const supportRows = (evidence.length ? evidence : [null]).slice(0, 3).map(id => ({

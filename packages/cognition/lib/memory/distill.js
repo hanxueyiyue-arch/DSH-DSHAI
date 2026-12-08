@@ -13,6 +13,7 @@ export function createDistiller({
   batchSize = DISTILL_BATCH_SIZE,
   capacity = 5000,
   timeZone = '',
+  canRun = () => true,
   logger = console
 } = {}) {
   if (typeof distillTurn !== 'function') throw new Error('createDistiller: 缺少 distillTurn');
@@ -21,13 +22,14 @@ export function createDistiller({
   const pending = [];
   let timer = null;
   let running = false;
+  let active = null;
   let disposed = false;
 
   const memories = () => (Array.isArray(store.memory?.memories) ? store.memory.memories : []);
   const alreadyDistilled = id => memories().some(row => row?.source?.fromMemoryId === id);
 
   function schedule(ms = delayMs) {
-    if (disposed || timer) return;
+    if (disposed || timer || !canRun()) return;
     timer = setTimeout(() => {
       timer = null;
       flush().catch(error => logger?.warn?.('[cognition] 浏览提炼失败', { error: error?.message }));
@@ -44,8 +46,10 @@ export function createDistiller({
   }
 
   async function flush() {
-    if (running || disposed || pending.length === 0) return [];
+    if (running || disposed || pending.length === 0 || !canRun()) return [];
     running = true;
+    const settled = Promise.withResolvers();
+    active = settled.promise;
     const batch = pending.splice(0, Math.max(1, batchSize));
     try {
       const observations = batch.map(row => ({
@@ -99,6 +103,8 @@ export function createDistiller({
       return created;
     } finally {
       running = false;
+      active = null;
+      settled.resolve();
       if (pending.length > 0) schedule(0);
     }
   }
@@ -113,6 +119,8 @@ export function createDistiller({
     enqueue,
     flush,
     processNow: flush,
+    idle: () => active,
+    resume: () => { if (pending.length) schedule(); },
     dispose,
     pendingCount: () => pending.length
   };

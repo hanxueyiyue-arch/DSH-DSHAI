@@ -77,6 +77,8 @@ export const blank = () => ({
   filters: blankFilters(),
   // 私信发送意图、墓碑与审计；不含凭证/token。
   dm: blankDmState(),
+  // 视频内容理解的阅读进度：{ progress: { [bvid]: { nextFrom, done, ... } } }
+  media: { progress: {} },
 });
 
 export function normalize(state) {
@@ -93,6 +95,11 @@ export function normalize(state) {
   state.account = normalizeAccount(state.account);
   state.filters = normalizeFilters(state.filters);
   state.dm = normalizeDmState(state.dm);
+  // 旧 state.json 没有 media 字段：补齐但不丢已有进度。
+  if (!state.media || typeof state.media !== 'object' || Array.isArray(state.media)) state.media = { progress: {} };
+  if (!state.media.progress || typeof state.media.progress !== 'object' || Array.isArray(state.media.progress)) {
+    state.media.progress = {};
+  }
   return state;
 }
 
@@ -211,10 +218,13 @@ export function quotaForToday(state) {
   return { ...base, hourUsed: currentHour ? Number(state.quota.hourUsed) || 0 : 0 };
 }
 
-// 测试数据识别只看显式标记（isTest / testRecord），不依赖任何历史文本指纹。
+// V0.1 教程样例的唯一兼容指纹；仅用于明确标记的测试数据清理。
+const LEGACY_DRAFT_TEXT = '这是一条 DSHAI V0.1 功能测试草稿，仅用于验证本地存储，不需要实际发布。';
+
 export function isTestDraft(entry) {
   if (!entry || typeof entry !== 'object' || entry.isTest === false) return false;
-  return entry.isTest === true || entry.testRecord === true;
+  if (entry.isTest === true || entry.testRecord === true) return true;
+  return entry.kind === 'comment' && entry.targetBvid === 'BV1JYsd6sE4k' && entry.text === LEGACY_DRAFT_TEXT;
 }
 
 export function isTestObservation(entry) {

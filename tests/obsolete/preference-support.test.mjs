@@ -35,12 +35,12 @@ const pref = (title, content, confidence = 0.6) => ({ kind: 'fact', layer: 'pref
   const before = store.memories.length;
   const r = addMemory(store, pref('日记每篇上限6000字', '用户要求日记每篇字数上限为6000字。'), { now: now + 60_000 });
   check('重复确认不新增行', store.memories.length === before, `${before} → ${store.memories.length}`);
-  check('返回 merged 标记', r.merged === 'preference-support', JSON.stringify(r));
+  check('返回 merged 标记', r.merged === 'duplicate', JSON.stringify(r));
   const row = store.memories[0];
-  check('support 累加到 2', row.support === 2, String(row.support));
-  check('置信度上调', row.confidence > 0.6, String(row.confidence));
+  check('重复确认 support 保持 1', row.support === 1, String(row.support));
+  check('置信度保持 0.6', row.confidence === 0.6, String(row.confidence));
   check('置信度不超过 0.98', row.confidence <= 0.98, String(row.confidence));
-  check('更新了最近确认时间', row.lastConfirmedAt === now + 60_000, String(row.lastConfirmedAt));
+  check('重复确认不改最近确认时间', row.lastConfirmedAt === now, String(row.lastConfirmedAt));
 }
 
 // ---------- 近似但不完全相同也能合并 ----------
@@ -48,7 +48,7 @@ const pref = (title, content, confidence = 0.6) => ({ kind: 'fact', layer: 'pref
   const before = store.memories.length;
   addMemory(store, pref('日记每篇上限 6000 字', '用户要求：日记每篇字数上限为 6000 字。'), { now: now + 120_000 });
   check('标点/空格不同的同一条也能合并', store.memories.length === before, `${before} → ${store.memories.length}`);
-  check('support 累加到 3', store.memories[0].support === 3, String(store.memories[0].support));
+  check('近似重复 support 保持 1', store.memories[0].support === 1, String(store.memories[0].support));
 }
 
 // ---------- 不同偏好不会被误合并 ----------

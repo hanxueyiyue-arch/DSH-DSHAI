@@ -40,7 +40,7 @@ function makeStore(identity = {}) {
 
 // ---------- B. 只填了姓名、没填性别 → 仍不锁定 ----------
 {
-  const store = makeStore({ name: '小鲸鱼' });
+  const store = makeStore({ name: '测试角色' });
   const p = ensurePersona(store, { now: 2000 });
   check('B 只有姓名 → locked 为 false', p.locked === false, String(p.locked));
   check('B 只有姓名 → 不落盘', !existsSync(join(store.root, 'persona.json')));
@@ -48,11 +48,11 @@ function makeStore(identity = {}) {
 
 // ---------- C. 姓名 + 性别齐全 → 落地并锁定 ----------
 {
-  const store = makeStore({ name: '小鲸鱼', gender: '女', profileText: '性格：傲娇、活泼。' });
+  const store = makeStore({ name: '测试角色', gender: '女', profileText: '性格：傲娇、活泼。' });
   const p = ensurePersona(store, { now: 3000 });
   check('C 身份齐全 → locked 为 true', p.locked === true, String(p.locked));
   check('C 身份齐全 → initializedAt 已写', p.initializedAt === 3000, String(p.initializedAt));
-  check('C 身份齐全 → initial 记录正确', p.initial?.name === '小鲸鱼' && p.initial?.gender === '女', JSON.stringify(p.initial));
+  check('C 身份齐全 → initial 记录正确', p.initial?.name === '测试角色' && p.initial?.gender === '女', JSON.stringify(p.initial));
   check('C 身份齐全 → persona.json 已落盘', existsSync(join(store.root, 'persona.json')));
   const saved = JSON.parse(readFileSync(join(store.root, 'persona.json'), 'utf8'));
   check('C 落盘内容 locked=true', saved.locked === true);
@@ -81,7 +81,7 @@ function makeStore(identity = {}) {
 
 // ---------- F. 锁定后 appendHistory 不覆盖 initial ----------
 {
-  const store = makeStore({ name: '小鲸鱼', gender: '女', profileText: '初设文本' });
+  const store = makeStore({ name: '测试角色', gender: '女', profileText: '初设文本' });
   const base = ensurePersona(store, { now: 7000 });
   const next = appendHistory(store, { at: 8000, source: 'growth', note: '长了一点' });
   check('F history 追加一条', next.history.length === base.history.length + 1, String(next.history.length));
@@ -91,7 +91,7 @@ function makeStore(identity = {}) {
 
 // ---------- G. personaView 暴露 locked 与 derived ----------
 {
-  const store = makeStore({ name: '小鲸鱼', gender: '女' });
+  const store = makeStore({ name: '测试角色', gender: '女' });
   const view = personaView(store, { now: 9000 });
   check('G view.locked 为 true', view.locked === true);
   check('G view.initial 存在', view.initial !== null);
@@ -101,7 +101,7 @@ function makeStore(identity = {}) {
 
 // ---------- H. derivedPersona 从记忆派生，不改 initial ----------
 {
-  const store = makeStore({ name: '小鲸鱼', gender: '女' });
+  const store = makeStore({ name: '测试角色', gender: '女' });
   const now = 10 * 24 * 3600 * 1000;
   store.memory.memories = [
     { kind: 'fact', importance: 4, createdAt: new Date(now - 3 * 24 * 3600 * 1000).toISOString(), title: '她喜欢深海' },
@@ -112,7 +112,7 @@ function makeStore(identity = {}) {
   check('H derived 统计到近期记忆', basedOn >= 1, JSON.stringify(derived).slice(0, 140));
   check('H derived 有 summary 文本', typeof derived?.summary === 'string' && derived.summary.length > 0);
   const persona = ensurePersona(store, { now });
-  check('H initial 不因记忆变化', persona.initial?.name === '小鲸鱼');
+  check('H initial 不因记忆变化', persona.initial?.name === '测试角色');
 }
 
 // ---------- 清理 ----------

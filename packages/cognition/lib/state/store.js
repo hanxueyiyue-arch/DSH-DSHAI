@@ -2,17 +2,60 @@
 // 所有写操作串行；读取直接返回内存中的当前对象。
 
 import { join } from 'node:path';
-import { mkdir, readdir, rename, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { readJson, readText, writeJsonAtomic, appendJsonl } from './atomic.js';
 import { ACTIVITY_TAIL_MAX, blankBehavior, blankMemory, blankSelf, normalizeBehavior, normalizeMemory, normalizeSelf } from './schema.js';
 import { acquireLock } from '../host/lock.js';
 import { appendEventOnce, loadGraph, readEvents, rebuild } from '../memory/assoc-store.js';
 import { scanDiaries, readDiary as readJournalDiary } from '../memory/journal-store.js';
+import { dailyFile, listJsonlFiles, pickPart } from './paths.js';
 
-const monthOf = timestamp => {
-  const date = new Date(Number.isFinite(timestamp) ? timestamp : Date.now());
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
-};
+// 台账按「月目录 + 日文件」存：路径规则见 state/paths.js。
+// 旧的 `YYYY-MM.jsonl` 仍可被读到（迁移期兼容），新写入一律按日。
+
+// 归档文件名用「本地年月」：YYYY-MM.jsonl。
+function monthOf(at) {
+  const d = new Date(Number(at) || Date.now());
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+// experience 落盘前剔除的字段：预算审计在 budget 账本，能力目录在 catalog/current.json。
+// 只剔除落盘副本，内存里的 event 不动（循环仍在用 payload.capabilities 选工具）。
+function slimExperienceEvent(event) {
+  if (!event || typeof event !== 'object') return event;
+  const { budget, ...rest } = event;
+  const payload = rest.payload && typeof rest.payload === 'object' ? { ...rest.payload } : rest.payload;
+  if (payload && typeof payload === 'object') delete payload.capabilities;
+  const direction = rest.direction === 'out' ? 'out' : 'in';
+  // 通道：QQ 事件带 source.platform；B 站私信没有，按默认通道记。
+  const channel = rest.channel || rest.source?.platform || payload?.channel || 'bili-dm';
+  return { ...rest, direction, channel, payload };
+}
+
+// trace 的 decide.input 只留计数：要细节看 stages.recall。
+const COUNT_KEYS = ['recent', 'memoryIds', 'tools', 'openLoops', 'diary', 'insights', 'traits', 'allowedActions'];
+function compactDecideInput(input) {
+  if (!input || typeof input !== 'object') return input;
+  const out = {};
+  for (const key of COUNT_KEYS) {
+    if (Array.isArray(input[key])) out[key] = input[key].length;
+  }
+  return out;
+}
+
+function slimTrace(trace) {
+  if (!trace || typeof trace !== 'object') return trace;
+  const stages = trace.stages && typeof trace.stages === 'object' ? { ...trace.stages } : trace.stages;
+  if (stages && stages.decide && typeof stages.decide === 'object') {
+    const decide = { ...stages.decide };
+    if (decide.input) decide.input = compactDecideInput(decide.input);
+    stages.decide = decide;
+  }
+  return { ...trace, stages };
+}
+
 
 export function createStore({
   root,
@@ -26,7 +69,9 @@ export function createStore({
     self: join(root, 'self.json'),
     memory: join(root, 'memory.json'),
     behavior: join(root, 'behavior.json'),
-    skills: join(root, 'skills', 'tool-usage.json'),
+    skills: join(root, 'catalog', 'tool-usage.json'),
+    lastTools: join(root, 'catalog', 'last-tools.json'),
+    queryState: join(root, 'catalog', 'history-query.json'),
     alarms: join(root, 'schedule', 'alarms.json'),
     lock: join(root, 'run.lock')
   };
@@ -39,7 +84,7 @@ export function createStore({
     events: join(root, 'events'),
     associations: join(root, 'associations'),
     personality: join(root, 'personality'),
-    skills: join(root, 'skills'),
+    catalog: join(root, 'catalog'),
     schedule: join(root, 'schedule')
   };
 
@@ -70,7 +115,7 @@ export function createStore({
           mkdir(dirs.events, { recursive: true }),
           mkdir(dirs.associations, { recursive: true }),
           mkdir(dirs.personality, { recursive: true }),
-          mkdir(dirs.skills, { recursive: true }),
+          mkdir(dirs.catalog, { recursive: true }),
           mkdir(dirs.schedule, { recursive: true })
         ]);
         if (lock) lockHandle = await acquireLock(paths.lock, { clock });
@@ -91,11 +136,32 @@ export function createStore({
     return ensurePromise;
   }
 
+  // 合并写入（2026-11-30）：一轮里多次 save 不立刻落盘，回合结束统一 flush 一次。
+  // 注意：读路径读的是内存对象，行为不变；但进程在回合中途崩溃会丢掉本轮改动。
+  let coalescing = false;
+  const dirty = new Set();
+
+  function beginCoalesce() {
+    coalescing = true;
+    dirty.clear();
+  }
+
+  async function flushCoalesce() {
+    coalescing = false;
+    const pending = [...dirty];
+    dirty.clear();
+    if (pending.includes("memory")) await writeJsonAtomic(paths.memory, memory);
+    if (pending.includes("behavior")) await writeJsonAtomic(paths.behavior, behavior);
+    if (pending.includes("self")) await writeJsonAtomic(paths.self, self);
+    return pending;
+  }
+
   async function saveSelf(mutator) {
     await ensure();
     return serialize(async () => {
       mutator(self);
       self.updatedAt = nowIso();
+      if (coalescing) { dirty.add('self'); return self; }
       await writeJsonAtomic(paths.self, self);
       return self;
     });
@@ -106,6 +172,7 @@ export function createStore({
     return serialize(async () => {
       mutator(memory);
       memory.updatedAt = nowIso();
+      if (coalescing) { dirty.add('memory'); return memory; }
       await writeJsonAtomic(paths.memory, memory);
       return memory;
     });
@@ -116,6 +183,7 @@ export function createStore({
     return serialize(async () => {
       mutator(behavior);
       behavior.updatedAt = nowIso();
+      if (coalescing) { dirty.add('behavior'); return behavior; }
       await writeJsonAtomic(paths.behavior, behavior);
       return behavior;
     });
@@ -168,27 +236,98 @@ export function createStore({
   async function appendExperience(event) {
     await ensure();
     const at = Number.isFinite(event?.at) ? event.at : clock();
-    await appendJsonl(join(dirs.experience, `${monthOf(at)}.jsonl`), {
-      schema: 1,
-      kind: 'event',
-      receivedAt: clock(),
-      event
-    });
+    const slim = slimExperienceEvent(event);
+    const record = { schema: 1, kind: 'event', receivedAt: clock(), event: slim };
+    const file = await pickPart(dirs.experience, at, Buffer.byteLength(JSON.stringify(record)));
+    await appendJsonl(file, record);
+    // 工具目录变了就补一行变更事件，让台账自解释（改名前后能对上）。
+    try {
+      await recordToolChanges(event, at);
+    } catch {
+      // 目录比对失败不影响事件落盘。
+    }
+  }
+
+  async function readLastTools() {
+    const data = await readJson(paths.lastTools);
+    return data && Array.isArray(data.tools) ? data : null;
+  }
+
+  // 查询状态：记录"这次对话里已经给她看过哪些"，供重查时排除/回补。
+  // 按 查询键 分组，会话空闲由调用方按时长清理。
+  async function readQueryState() {
+    const data = await readJson(paths.queryState);
+    return data && typeof data === 'object' && data.sessions && typeof data.sessions === 'object'
+      ? data
+      : { schema: 1, sessions: {} };
+  }
+
+  async function writeQueryState(next) {
+    await ensure();
+    await writeJsonAtomic(paths.queryState, next);
+    return next;
+  }
+
+  async function writeToolEvent(at, payload) {
+    const event = {
+      id: `tool-change-${at}-${randomUUID()}`,
+      type: payload.type,
+      direction: 'in',
+      at,
+      actor: { kind: 'system' },
+      payload
+    };
+    const record = { schema: 1, kind: 'event', receivedAt: clock(), event };
+    const file = await pickPart(dirs.experience, at, Buffer.byteLength(JSON.stringify(record)));
+    await appendJsonl(file, record);
+  }
+
+  async function recordToolChanges(event, at) {
+    const caps = event?.payload?.capabilities;
+    if (!Array.isArray(caps) || caps.length === 0) return;
+    const now = caps
+      .filter(item => item && typeof item.tool === 'string' && item.tool)
+      .map(item => ({ tool: item.tool, description: String(item.description ?? '') }));
+    if (now.length === 0) return;
+    const prev = await readLastTools();
+    if (!prev) {
+      await writeJsonAtomic(paths.lastTools, { schema: 1, at, tools: now });
+      return;
+    }
+    const prevByTool = new Map(prev.tools.map(item => [item.tool, item.description ?? '']));
+    const nowByTool = new Map(now.map(item => [item.tool, item.description ?? '']));
+    let removed = [...prevByTool.keys()].filter(tool => !nowByTool.has(tool));
+    let added = [...nowByTool.keys()].filter(tool => !prevByTool.has(tool));
+    if (removed.length === 0 && added.length === 0) return;
+
+    // 改名判定：一旧一新描述完全一致才算；描述也变了就分别记 added/removed，不猜。
+    const renames = [];
+    for (const from of [...removed]) {
+      const desc = prevByTool.get(from);
+      const match = desc
+        ? added.find(to => nowByTool.get(to) === desc)
+        : null;
+      if (!match) continue;
+      renames.push({ from, to: match });
+      removed = removed.filter(item => item !== from);
+      added = added.filter(item => item !== match);
+    }
+    for (const pair of renames) {
+      await writeToolEvent(at, { type: 'tool-renamed', from: pair.from, to: pair.to });
+    }
+    if (removed.length > 0) await writeToolEvent(at, { type: 'tool-removed', tools: removed });
+    if (added.length > 0) await writeToolEvent(at, { type: 'tool-added', tools: added });
+    await writeJsonAtomic(paths.lastTools, { schema: 1, at, tools: now });
   }
 
   async function readExperience() {
     await ensure();
-    let files = [];
-    try {
-      files = await readdir(dirs.experience);
-    } catch {
-      return [];
-    }
+    const files = await listJsonlFiles(dirs.experience);
     const records = [];
-    for (const file of files.filter(name => name.endsWith('.jsonl')).sort()) {
+    for (const file of files) {
       let text = '';
       try {
-        text = await readText(join(dirs.experience, file));
+        text = await readText(file.path);
       } catch {
         continue;
       }
@@ -202,14 +341,15 @@ export function createStore({
         }
       }
     }
-    return records;
+    return records.sort((a, b) => Number(a?.event?.at ?? 0) - Number(b?.event?.at ?? 0));
   }
 
   async function appendActivity(row) {
     await ensure();
     const at = Number.isFinite(row?.at) ? row.at : clock();
     const entry = { schema: 1, ...row, at };
-    await appendJsonl(join(dirs.activity, `${monthOf(at)}.jsonl`), entry);
+    const file = await pickPart(dirs.activity, at, Buffer.byteLength(JSON.stringify(entry)));
+    await appendJsonl(file, entry);
     await saveMemory(memory => {
       memory.activity.push(entry);
       memory.activity = memory.activity.slice(-ACTIVITY_TAIL_MAX);
@@ -307,7 +447,7 @@ export function createStore({
     return entry;
   }
 
-  async function appendPendingResolved({ actionId, correlationId, outcome = 'resolved' }) {
+  async function appendPendingResolved({ actionId, correlationId, outcome = 'resolved', backfilled = false }) {
     await ensure();
     await appendJsonl(join(dirs.events, 'pending-actions.jsonl'), {
       schema: 1,
@@ -315,8 +455,73 @@ export function createStore({
       at: clock(),
       actionId,
       correlationId,
-      outcome
+      outcome,
+      ...(backfilled ? { backfilled: true } : {})
     });
+  }
+
+  // 维护：把 pending-actions 压回"未结算 + 最近 N 天已结算"，其余丢弃。
+  // 为什么可以丢：它是动作级 WAL，只对"还能回执的动作"和"最近排查"有用。
+  async function compactPendingActions({ now = Date.now(), keepDays = 7 } = {}) {
+    await ensure();
+    const file = join(dirs.events, 'pending-actions.jsonl');
+    const text = await readText(file);
+    if (!text) return { ok: true, kept: 0, dropped: 0 };
+    const cutoff = now - keepDays * 86_400_000;
+    const rows = [];
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try { rows.push(JSON.parse(line)); } catch { /* 坏行丢弃 */ }
+    }
+    const groups = new Map();
+    for (const row of rows) {
+      const id = row?.actionId;
+      if (!id) continue;
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(row);
+    }
+    const keep = [];
+    let dropped = 0;
+    for (const group of groups.values()) {
+      const last = group[group.length - 1];
+      const settled = last?.op === 'resolved' || last?.op === 'failed';
+      const at = Number(last?.at) || 0;
+      if (!settled || at >= cutoff) keep.push(...group);
+      else dropped += group.length;
+    }
+    keep.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, keep.map(row => JSON.stringify(row)).join('\n') + (keep.length ? '\n' : ''), 'utf8');
+    // 覆盖前先备份一份（只留最近 3 份）：压缩逻辑万一出错还能捞回来。
+    try {
+      const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+      writeFileSync(join(dirs.events, `pending-actions.${stamp}.bak`), text, 'utf8');
+      const backups = (await readdir(dirs.events))
+        .filter(name => /^pending-actions\..*\.bak$/.test(name))
+        .sort();
+      for (const name of backups.slice(0, Math.max(0, backups.length - 3))) {
+        try { await rm(join(dirs.events, name), { force: true }); } catch { /* 清理失败不影响压缩 */ }
+      }
+    } catch { /* 备份失败不阻止压缩：tmp 还在，rename 前失败不会破坏原文件 */ }
+    renameSync(tmp, file);
+    return { ok: true, kept: keep.length, dropped };
+  }
+
+  // 维护：滚动出来的旧事件日志按天清理（保留最近 N 天）；当前 log.jsonl 不动。
+  async function pruneEventLogs({ now = Date.now(), keepDays = 14 } = {}) {
+    await ensure();
+    const cutoff = now - keepDays * 86_400_000;
+    const names = (await readdir(dirs.events)).filter(name => /^log-.*\.jsonl$/.test(name));
+    let removed = 0;
+    for (const name of names) {
+      const file = join(dirs.events, name);
+      const info = await stat(file).catch(() => null);
+      if (!info) continue;
+      if (Number(info.mtimeMs) >= cutoff) continue;
+      await rm(file, { force: true });
+      removed += 1;
+    }
+    return { ok: true, removed, scanned: names.length };
   }
 
   async function readPendingActions() {
@@ -369,18 +574,19 @@ export function createStore({
   async function appendTrace(trace) {
     await ensure();
     const at = Number.isFinite(trace?.at) ? trace.at : clock();
-    const entry = { schema: 1, ...trace, at };
-    await appendJsonl(join(dirs.trace, `${monthOf(at)}.jsonl`), entry);
+    const entry = { schema: 1, ...slimTrace(trace), at };
+    const file = await pickPart(dirs.trace, at, Buffer.byteLength(JSON.stringify(entry)));
+    await appendJsonl(file, entry);
     return entry;
   }
 
   async function readTraces({ limit = 20 } = {}) {
     await ensure();
     const size = Math.min(Math.max(Number(limit) || 20, 1), 500);
-    const names = (await readdir(dirs.trace)).filter(name => name.endsWith('.jsonl')).sort();
+    const files = await listJsonlFiles(dirs.trace);
     const rows = [];
-    for (const name of names) {
-      const text = await readText(join(dirs.trace, name));
+    for (const file of files) {
+      const text = await readText(file.path);
       if (!text) continue;
       for (const line of text.split('\n')) {
         if (!line.trim()) continue;
@@ -391,7 +597,7 @@ export function createStore({
         }
       }
     }
-    return rows.slice(-size);
+    return rows.sort((a, b) => Number(a?.at ?? 0) - Number(b?.at ?? 0)).slice(-size);
   }
 
   // 归档不是删除：行原样写进 archive/YYYY-MM.jsonl，之后从活跃池移走。
@@ -450,9 +656,13 @@ export function createStore({
     ensure,
     saveSelf,
     saveMemory,
+    beginCoalesce,
+    flushCoalesce,
     saveBehavior,
     readSkills,
     saveSkills,
+    readQueryState,
+    writeQueryState,
     readAlarms,
     saveAlarms,
     appendExperience,
@@ -467,6 +677,8 @@ export function createStore({
     appendPendingAction,
     appendPendingResolved,
     readPendingActions,
+    compactPendingActions,
+    pruneEventLogs,
     appendActivity,
     readDiary,
     listDiaries,
